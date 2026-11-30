@@ -24,7 +24,8 @@ module Bolt
 
           ssh_config = @load_config ? Net::SSH::Config.for(target.host) : {}
           @user = @target.user || ssh_config[:user] || Etc.getlogin
-          @strict_host_key_checking = ssh_config[:strict_host_key_checking]
+          # net-ssh reports StrictHostKeyChecking=no as a :never verifier
+          @strict_host_key_checking = ssh_config[:verify_host_key] != :never
 
           @logger = Bolt::Logger.logger(@target.safe_name)
           @transport_logger = transport_logger
@@ -58,8 +59,8 @@ module Bolt
           # Support both net-ssh 4 and 5. We use 5 in packaging, but Beaker pins to 4 so we
           # want the gem to be compatible with version 4.
           options[:verify_host_key] = if target.options['host-key-check'].nil?
-                                        # Fall back to SSH behavior. This variable will only be set in net-ssh 5.3+.
-                                        if @strict_host_key_checking.nil? || @strict_host_key_checking
+                                        # Fall back to SSH behavior.
+                                        if @strict_host_key_checking
                                           net_ssh_verifier(:always)
                                         else
                                           # SSH's behavior with StrictHostKeyChecking=no: adds new keys to known_hosts.
