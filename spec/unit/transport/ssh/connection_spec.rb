@@ -5,9 +5,11 @@ require 'net/ssh'
 require 'bolt/inventory'
 require 'bolt/transport/ssh/connection'
 require 'bolt_spec/errors'
+require 'bolt_spec/files'
 
 describe Bolt::Transport::SSH::Connection, unless: Bolt::Util.windows? do
   include BoltSpec::Errors
+  include BoltSpec::Files
 
   let(:uri) { 'ssh://foo.example.com' }
   let(:inventory) { Bolt::Inventory.empty }
@@ -27,6 +29,16 @@ describe Bolt::Transport::SSH::Connection, unless: Bolt::Util.windows? do
       exitcode
     end
     [in_w, out_r, err_r, th]
+  end
+
+  # Makes net-ssh read the given SSH config instead of the files on this machine
+  def with_ssh_config(contents)
+    with_tempfile_containing('ssh_config', contents) do |file|
+      allow(Net::SSH::Config).to receive(:for).and_wrap_original do |original, host|
+        original.call(host, [file.path])
+      end
+      yield
+    end
   end
 
   context "when setting user" do
@@ -155,7 +167,7 @@ describe Bolt::Transport::SSH::Connection, unless: Bolt::Util.windows? do
       allow(Net::SSH).to receive(:start) do |_, _, options|
         expect(options[:verify_host_key]).to be_instance_of(Net::SSH::Verifiers::Always)
       end
-      subject.connect
+      with_ssh_config('') { subject.connect }
     end
 
     it "downgrades to lenient if host-key-check is false" do
@@ -167,22 +179,27 @@ describe Bolt::Transport::SSH::Connection, unless: Bolt::Util.windows? do
       subject.connect
     end
 
-    it "defers to SSH config if host-key-check is unset" do
-      expect(Net::SSH::Config).to receive(:for).and_return(strict_host_key_checking: false)
+    it "accepts new host keys if host-key-check is unset and SSH config disables StrictHostKeyChecking" do
       allow(Net::SSH).to receive(:start) do |_, _, options|
         expect(options[:verify_host_key]).to be_instance_of(Net::SSH::Verifiers::AcceptNewOrLocalTunnel)
       end
-      subject.connect
+      with_ssh_config("StrictHostKeyChecking no\n") { subject.connect }
+    end
+
+    it "performs secure host key verification if SSH config enables StrictHostKeyChecking" do
+      allow(Net::SSH).to receive(:start) do |_, _, options|
+        expect(options[:verify_host_key]).to be_instance_of(Net::SSH::Verifiers::Always)
+      end
+      with_ssh_config("StrictHostKeyChecking yes\n") { subject.connect }
     end
 
     it "ignores SSH config if host-key-check is set" do
       inventory.set_config(target, 'ssh', 'host-key-check' => false)
 
-      expect(Net::SSH::Config).to receive(:for).and_return(strict_host_key_checking: true)
       allow(Net::SSH).to receive(:start) do |_, _, options|
         expect(options[:verify_host_key]).to be_instance_of(Net::SSH::Verifiers::Never)
       end
-      subject.connect
+      with_ssh_config("StrictHostKeyChecking yes\n") { subject.connect }
     end
 
     it "rejects the connection if host key verification fails" do
