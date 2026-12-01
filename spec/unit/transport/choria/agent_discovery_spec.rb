@@ -59,6 +59,23 @@ describe Bolt::Transport::Choria do
       expect(transport.has_agent?(target2, 'file_transfer')).to be true
     end
 
+    it 'excludes an openbolt_apply agent below 1.0.0 and keeps one at it' do
+      result = make_rpc_result(sender: target, data: {
+                                 agents: [{ 'agent' => 'openbolt_apply', 'version' => '0.9.0' }]
+                               })
+      result2 = make_rpc_result(sender: target2, data: {
+                                  agents: [{ 'agent' => 'openbolt_apply', 'version' => '1.0.0' }]
+                                })
+
+      fact_results = [make_rpc_result(sender: target, data: { value: 'RedHat' }),
+                      make_rpc_result(sender: target2, data: { value: 'RedHat' })]
+      allow(mock_rpc_client).to receive_messages(agent_inventory: [result, result2], get_fact: fact_results)
+
+      transport.discover_agents([target, target2])
+      expect(transport.has_agent?(target, 'openbolt_apply')).to be false
+      expect(transport.has_agent?(target2, 'openbolt_apply')).to be true
+    end
+
     it 'excludes a file_transfer agent that reports no version' do
       result = make_rpc_result(sender: target, data: { agents: [{ 'agent' => 'file_transfer' }] })
       allow(mock_rpc_client).to receive_messages(agent_inventory: [result],
