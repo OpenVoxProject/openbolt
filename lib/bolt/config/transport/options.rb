@@ -6,6 +6,9 @@ module Bolt
       module Options
         LOGIN_SHELLS = %w[sh bash zsh dash ksh powershell].freeze
 
+        # The largest 32-bit integer is the most a Choria timeout option can be.
+        CHORIA_MAX_TIMEOUT = (2**31) - 1
+
         # Definitions used to validate config options.
         # https://github.com/puppetlabs/bolt/blob/main/schemas/README.md
         TRANSPORT_OPTIONS = {
@@ -71,6 +74,7 @@ module Bolt
             description: "How long to wait in seconds for commands and scripts to complete when using the " \
                          "Choria transport.",
             minimum: 1,
+            maximum: CHORIA_MAX_TIMEOUT,
             _plugin: true,
             _default: 60,
             _example: 120
@@ -86,6 +90,7 @@ module Bolt
             description: "How long to wait in seconds for the initial TCP connection to a Choria broker. " \
                          "If the connection cannot be made within this time, the operation fails.",
             minimum: 1,
+            maximum: CHORIA_MAX_TIMEOUT,
             _plugin: true,
             _default: 30,
             _example: 60
@@ -97,6 +102,7 @@ module Bolt
                          "shell.list polling. Distinct from command-timeout and task-timeout which " \
                          "govern the overall duration of commands and tasks.",
             minimum: 1,
+            maximum: CHORIA_MAX_TIMEOUT,
             _plugin: true,
             _default: 30,
             _example: 60
@@ -106,6 +112,7 @@ module Bolt
             description: "How long to wait in seconds for targets to respond to a file transfer request. Default is " \
                          "300, and the wait is never shorter than the agent's DDL timeout of 120 seconds.",
             minimum: 1,
+            maximum: CHORIA_MAX_TIMEOUT,
             _plugin: true,
             _example: 600
           },
@@ -520,6 +527,7 @@ module Bolt
             type: Integer,
             description: "How long to wait in seconds for tasks to complete when using the Choria transport.",
             minimum: 1,
+            maximum: CHORIA_MAX_TIMEOUT,
             _plugin: true,
             _default: 300,
             _example: 300
