@@ -116,6 +116,20 @@ module BoltSpec
                       })
     end
 
+    # --- openbolt_apply result builders ---
+
+    def make_apply_status_result(sender, completed: true, exitcode: 0, timed_out: false, error: nil, stdout_size: 0, stderr_size: 0)
+      make_rpc_result(sender: sender, data: {
+                        completed: completed, exitcode: exitcode, timed_out: timed_out, error: error,
+                        stdout_size: stdout_size, stderr_size: stderr_size, runtime: 1.5
+                      })
+    end
+
+    # A page of a stream as the output action answers it. size is the size of the whole stream.
+    def make_apply_output_result(sender, page, size:, data: Base64.strict_encode64(page))
+      make_rpc_result(sender: sender, data: { data: data, bytes: page.bytesize, size: size })
+    end
+
     # --- Shell agent stub helpers ---
     # Accept a hash of { target => options }.
     #
