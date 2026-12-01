@@ -16,8 +16,8 @@ module Bolt
                 choria: %w[choria-config-file choria-mcollective-certname
                            choria-ssl-ca choria-ssl-cert choria-ssl-key
                            choria-collective choria-puppet-environment choria-rpc-timeout
-                           choria-task-timeout choria-command-timeout choria-brokers
-                           choria-broker-timeout],
+                           choria-task-timeout choria-command-timeout choria-apply-timeout
+                           choria-brokers choria-broker-timeout],
                 display: %w[format color verbose trace stream],
                 global: %w[help version log-level clear-cache] }.freeze
 
@@ -1148,6 +1148,10 @@ module Bolt
       define('--choria-command-timeout SECONDS', Integer,
              'Seconds to wait for commands and scripts to complete (default: 60).') do |timeout|
         @options[:'command-timeout'] = timeout
+      end
+      define('--choria-apply-timeout SECONDS', Integer,
+             'Seconds to wait for an apply, facts, or resources run to complete (default: 3600).') do |timeout|
+        @options[:'apply-timeout'] = timeout
       end
       define('--choria-brokers BROKERS',
              'Choria broker addresses in host or host:port format (comma-separated). Port defaults to 4222 if omitted.') do |brokers|

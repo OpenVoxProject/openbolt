@@ -6,9 +6,23 @@ module Bolt
       module Options
         LOGIN_SHELLS = %w[sh bash zsh dash ksh powershell].freeze
 
+        # The largest 32-bit integer is the most a Choria timeout option can be.
+        CHORIA_MAX_TIMEOUT = (2**31) - 1
+
         # Definitions used to validate config options.
         # https://github.com/puppetlabs/bolt/blob/main/schemas/README.md
         TRANSPORT_OPTIONS = {
+          "apply-timeout" => {
+            type: Integer,
+            description: "How long to wait in seconds for an apply, facts, or resources run to complete on a target " \
+                         "through the openbolt_apply agent. On expiry the run is stopped and the target fails. " \
+                         "Commands that OpenVox started can keep running.",
+            minimum: 1,
+            maximum: CHORIA_MAX_TIMEOUT,
+            _plugin: true,
+            _default: 3600,
+            _example: 7200
+          },
           "basic-auth-only" => {
             type: [TrueClass, FalseClass],
             description: "Whether to force basic authentication. This option is only available when using SSL.",
@@ -71,6 +85,7 @@ module Bolt
             description: "How long to wait in seconds for commands and scripts to complete when using the " \
                          "Choria transport.",
             minimum: 1,
+            maximum: CHORIA_MAX_TIMEOUT,
             _plugin: true,
             _default: 60,
             _example: 120
@@ -86,6 +101,7 @@ module Bolt
             description: "How long to wait in seconds for the initial TCP connection to a Choria broker. " \
                          "If the connection cannot be made within this time, the operation fails.",
             minimum: 1,
+            maximum: CHORIA_MAX_TIMEOUT,
             _plugin: true,
             _default: 30,
             _example: 60
@@ -94,32 +110,39 @@ module Bolt
             type: Integer,
             description: "How long to wait in seconds for nodes to respond to an RPC request. " \
                          "Used for lightweight operations like agent discovery, shell.start, and " \
-                         "shell.list polling. Distinct from command-timeout and task-timeout which " \
+                         "shell.list polling. Requests that carry file content, like file transfers " \
+                         "and the files and output of an apply block, wait file-transfer-timeout " \
+                         "instead. Distinct from command-timeout and task-timeout which " \
                          "govern the overall duration of commands and tasks.",
             minimum: 1,
+            maximum: CHORIA_MAX_TIMEOUT,
             _plugin: true,
             _default: 30,
             _example: 60
           },
           "file-transfer-timeout" => {
             type: Integer,
-            description: "How long to wait in seconds for targets to respond to a file transfer request. Default is " \
-                         "300, and the wait is never shorter than the agent's DDL timeout of 120 seconds.",
+            description: "How long to wait in seconds for targets to respond to a file transfer request, or when " \
+                         "sending the files or fetching the output of an apply block. Default is 300, and the wait " \
+                         "is never shorter than the agent's DDL timeout of 120 seconds.",
             minimum: 1,
+            maximum: CHORIA_MAX_TIMEOUT,
             _plugin: true,
             _example: 600
           },
           "message-data-size" => {
             type: Integer,
-            description: "The file content in one Choria RPC message, in kibibytes, for uploads, downloads and " \
-                         "directory listings. Default is 512, half the broker's 1 MiB message limit.",
+            description: "The file content in one Choria RPC message, in kibibytes, for uploads, downloads, " \
+                         "directory listings, and the files and output of an apply block. Default is 512, half " \
+                         "the broker's 1 MiB message limit.",
             minimum: 1,
             _plugin: true,
             _example: 256
           },
           "upload-batch-size" => {
             type: Integer,
-            description: "How many targets one chunk request is published to at a time. Default is 256.",
+            description: "How many targets one chunk request is published to at a time, for an upload or for the " \
+                         "files of an apply block. Default is 256.",
             minimum: 1,
             _plugin: true,
             _example: 100
@@ -520,6 +543,7 @@ module Bolt
             type: Integer,
             description: "How long to wait in seconds for tasks to complete when using the Choria transport.",
             minimum: 1,
+            maximum: CHORIA_MAX_TIMEOUT,
             _plugin: true,
             _default: 300,
             _example: 300

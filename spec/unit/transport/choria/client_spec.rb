@@ -329,6 +329,21 @@ describe Bolt::Transport::Choria do
     end
   end
 
+  describe '#prepare_targets' do
+    it 'ends the not-available error with the hint a call gives and adds nothing without one' do
+      stub_agents(target, %w[rpcutil])
+      result_opts = { action: 'task', name: 'apply', position: [] }
+      hint = 'Install the openbolt_apply agent to apply over Choria.'
+
+      _, without_hint = transport.prepare_targets([target], 'openbolt_apply', result_opts)
+      _, with_hint = transport.prepare_targets([target], 'openbolt_apply', result_opts, hint: hint)
+
+      message = "The 'openbolt_apply' agent is not available on choria://node1.example.com."
+      expect(without_hint.first.error_hash['msg']).to eq(message)
+      expect(with_hint.first.error_hash['msg']).to eq("#{message} #{hint}")
+    end
+  end
+
   describe '#index_results_by_sender' do
     it 'indexes results by sender for expected targets' do
       results = [

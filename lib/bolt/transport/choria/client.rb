@@ -230,11 +230,12 @@ module Bolt
       # @param agent_name [String] Required agent name (e.g. 'shell', 'bolt_tasks')
       # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
       # @param run_as [String, nil] The user the call names, which takes precedence over each target's run-as option
+      # @param hint [String, nil] Text added to the error for a target without the agent
       # @param callback [Proc] Called with :node_start and :node_result events
       # @return [Array] Two-element array:
       #   - [Array<Bolt::Target>] Targets that have the required agent and can run as the user
       #   - [Array<Bolt::Result>] Error results for the other targets
-      def prepare_targets(targets, agent_name, result_opts, run_as: nil, &callback)
+      def prepare_targets(targets, agent_name, result_opts, run_as: nil, hint: nil, &callback)
         targets.each { |target| callback&.call(type: :node_start, target: target) }
         configure_client(targets.first)
         discovery_failures = discover_agents(targets)
@@ -243,7 +244,8 @@ module Bolt
 
         agent_errors = incapable.each_with_object({}) do |target, errors|
           errors[target] = if discovered?(target)
-                             error_output("The '#{agent_name}' agent is not available on #{target.safe_name}.", 'bolt/choria-agent-not-available')
+                             message = ["The '#{agent_name}' agent is not available on #{target.safe_name}.", hint].compact.join(' ')
+                             error_output(message, 'bolt/choria-agent-not-available')
                            else
                              discovery_failures[target] || undiscovered_error(target)
                            end
