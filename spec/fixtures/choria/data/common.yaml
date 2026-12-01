@@ -37,6 +37,7 @@ mcollective::plugin_classes:
   - mcollective_agent_bolt_tasks
   - mcollective_agent_shell
   - mcollective_agent_file_transfer
+  - mcollective_agent_openbolt_apply
 
 # The module pins the gem at 2.27.0 for OpenVox 9 agents, which does not load
 # on their Ruby 4.0. Remove once choria-mcollective_choria ships the fix.
