@@ -35,6 +35,10 @@ module Bolt
     #     The controller needs the agent module's client files, which carry
     #     the client library the transport uses.
     #
+    #   openbolt_apply agent installed (>= 1.0.0): apply blocks, apply_prep,
+    #     and get_resources work. The node needs the OpenVox agent, since the
+    #     openbolt_apply agent runs on its Ruby.
+    #
     #   Plans are not yet supported.
     class Choria < Base
       def initialize
@@ -72,6 +76,18 @@ module Bolt
         impl = task.select_implementation(target, features)
         impl['input_method'] ||= default_input_method(impl['path'])
         impl
+      end
+
+      # Whether the task is one of OpenBolt's own helper scripts behind apply
+      # blocks, apply_prep, and get_resources, which the Applicator hands over
+      # as tasks. Only those take the apply route. A task of the same name
+      # from a module has its file in that module and is an ordinary task.
+      #
+      # @param task [Bolt::Task] The task to run
+      # @return [Boolean]
+      def apply_helper?(task)
+        libexec = File.join(Gem::Specification.find_by_name('openbolt').gem_dir, 'libexec')
+        task.files.any? { |file| File.identical?(File.dirname(file['path']), libexec) }
       end
 
       # Groups the targets by the implementation each selects. A target
@@ -125,6 +141,11 @@ module Bolt
       # @param callback [Proc] Called with :node_start and :node_result events
       # @return [Array<Bolt::Result>] Results for all targets (successes and failures)
       def batch_task(targets, task, arguments, options = {}, position = [], &callback)
+        # OpenBolt's apply helper tasks take the apply route whatever task-agent says.
+        if apply_helper?(task)
+          return Apply::Run.new(self).run(targets, task, targets.to_h { |target| [target, arguments] }, options, position, callback)
+        end
+
         chosen_agent = targets.first.options['task-agent'] || 'bolt_tasks'
         result_opts = { action: 'task', name: task.name, position: position }
 
@@ -175,6 +196,9 @@ module Bolt
       # @param callback [Proc] Called with :node_start and :node_result events
       # @return [Array<Bolt::Result>] Results for all targets
       def batch_task_with(targets, task, target_mapping, options = {}, position = [], &callback)
+        # The apply route runs one job for all targets, each with its own arguments.
+        return Apply::Run.new(self).run(targets, task, target_mapping, options, position, callback) if apply_helper?(task)
+
         # Pre-warm the agent cache so individual batch_task calls are cache hits.
         # A target that did not answer has no cache entry, and batch_task would
         # discover it again and wait out the timeout again, so it gets its
@@ -281,6 +305,7 @@ end
 require_relative 'choria/agent_discovery'
 require_relative 'choria/apply/arguments'
 require_relative 'choria/apply/collector'
+require_relative 'choria/apply/run'
 require_relative 'choria/apply/sender'
 require_relative 'choria/bolt_tasks'
 require_relative 'choria/client'
