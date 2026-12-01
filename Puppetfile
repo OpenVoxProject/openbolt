@@ -14,7 +14,7 @@ mod 'puppetlabs-inifile', '6.6.1'
 mod 'puppetlabs-apt', '11.5.0'
 mod 'puppetlabs-stdlib', '10.2.0'
 mod 'puppetlabs-powershell', '6.2.0'
-mod 'puppetlabs-pwshlib', '2.1.1'
+mod 'puppetlabs-pwshlib', '2.1.2'
 
 # Core types and providers for Puppet 6
 mod 'puppetlabs-augeas_core', '2.1.0'
