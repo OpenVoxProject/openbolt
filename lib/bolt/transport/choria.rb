@@ -38,8 +38,6 @@ module Bolt
     #   openbolt_apply agent installed (>= 1.0.0): apply blocks, apply_prep,
     #     and get_resources work. The node needs the OpenVox agent, since the
     #     openbolt_apply agent runs on its Ruby.
-    #
-    #   Plans are not yet supported.
     class Choria < Base
       def initialize
         super
@@ -56,10 +54,12 @@ module Bolt
       end
 
       # Task selection does not use this list, since select_implementation
-      # below overrides the Base method that reads it. The list is kept for
-      # apply_prep, which reads a transport's provided features.
+      # below overrides the Base method that reads it. apply_prep reads it and
+      # installs no agent on a target whose transport provides puppet-agent.
+      # A node that can run an apply over Choria has the OpenVox agent
+      # already, since the openbolt_apply agent runs on its Ruby.
       def provided_features
-        %w[shell powershell]
+        %w[shell powershell puppet-agent]
       end
 
       # Override to select task implementation based on the target's OS.
