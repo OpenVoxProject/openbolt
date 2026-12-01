@@ -29,20 +29,30 @@ describe Bolt::Config::Transport::Choria do
       end
     end
 
-    %w[command-timeout broker-timeout rpc-timeout file-transfer-timeout task-timeout message-data-size upload-batch-size].each do |opt|
+    %w[command-timeout broker-timeout rpc-timeout file-transfer-timeout task-timeout apply-timeout message-data-size
+       upload-batch-size].each do |opt|
       it "#{opt} rejects non-integer value" do
         data[opt] = 'not_an_integer'
         expect { transport.new(data) }.to raise_error(Bolt::ValidationError)
       end
     end
 
-    %w[command-timeout broker-timeout rpc-timeout file-transfer-timeout task-timeout].each do |opt|
+    %w[command-timeout broker-timeout rpc-timeout file-transfer-timeout task-timeout apply-timeout].each do |opt|
       it "#{opt} accepts 2147483647 but not 2147483648" do
         data[opt] = 2_147_483_647
         expect { transport.new(data) }.not_to raise_error
         data[opt] = 2_147_483_648
         expect { transport.new(data) }.to raise_error(Bolt::ValidationError, /maximum of 2147483647/)
       end
+    end
+
+    it 'apply-timeout defaults to 3600 seconds' do
+      expect(transport.new(data)['apply-timeout']).to eq(3600)
+    end
+
+    it 'apply-timeout rejects zero' do
+      data['apply-timeout'] = 0
+      expect { transport.new(data) }.to raise_error(Bolt::ValidationError, /minimum of 1/)
     end
 
     it 'file-transfer-timeout has no default, so the library\'s own wait applies' do

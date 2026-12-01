@@ -254,6 +254,19 @@ describe 'parser' do
       end
     end
 
+    describe '--choria-apply-timeout' do
+      it 'parses an integer timeout' do
+        parser.permute(%w[--choria-apply-timeout 7200])
+        expect(options[:'apply-timeout']).to eq(7200)
+      end
+
+      it 'rejects non-integer value' do
+        expect { parser.permute(%w[--choria-apply-timeout slow]) }.to raise_error(
+          Bolt::CLIError, /Invalid parameter.*--choria-apply-timeout/
+        )
+      end
+    end
+
     describe '--choria-task-agent' do
       it 'parses a valid agent' do
         parser.permute(%w[--choria-task-agent shell])

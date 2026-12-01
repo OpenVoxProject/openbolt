@@ -8,6 +8,7 @@ module Bolt
     module Transport
       class Choria < Base
         OPTIONS = %w[
+          apply-timeout
           cleanup
           collective
           command-timeout
@@ -32,6 +33,7 @@ module Bolt
         ].sort.freeze
 
         DEFAULTS = {
+          'apply-timeout' => 3600,
           'cleanup' => true,
           'command-timeout' => 60,
           'broker-timeout' => 30,
