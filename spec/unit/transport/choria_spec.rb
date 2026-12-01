@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'bolt/applicator'
 require 'bolt/executor'
 require 'bolt_spec/choria'
 require 'bolt_spec/sensitive'
@@ -650,6 +651,68 @@ describe Bolt::Transport::Choria do
 
       expect(results.find { |result| result.target == target }.value).to eq('result' => 'ok')
       expect(results.find { |result| result.target == target2 }.error_hash).to include(no_implementation_for_target2)
+    end
+  end
+
+  describe 'the apply helper tasks' do
+    let(:applicator) { Bolt::Applicator.new(inventory, nil, nil, nil, nil, nil, nil, 2, {}) }
+    let(:catalog_task) { applicator.catalog_apply_task }
+    let(:helper_path) { catalog_task.files.first['path'] }
+    let(:helper_arguments) { { 'catalog' => { 'name' => 'node1' }, 'plugins' => Base64.encode64('tarball') } }
+
+    before(:each) do
+      allow(File).to receive(:binread).and_call_original
+      allow(File).to receive(:binread).with(helper_path).and_return('helper')
+    end
+
+    it "take the apply route through batch_task whatever task-agent says, and a module's task of the same name does not" do
+      stub_agents(target, %w[rpcutil openbolt_apply])
+      inventory.set_config(target, %w[choria task-agent], 'shell')
+      stub_apply_job(target => { stdout: '{"status":"ok"}' })
+
+      values = [catalog_task, applicator.custom_facts_task, applicator.query_resources_task].map do |task|
+        transport.batch_task([target], task, helper_arguments).first.value
+      end
+      module_task = make_apply_helper_task('apply_helpers::apply_catalog', '/modules/apply_helpers/tasks/apply_catalog.rb')
+      other = transport.batch_task([target], module_task, helper_arguments).first
+
+      expect(values).to eq([{ 'status' => 'ok' }] * 3)
+      expect(other.error_hash['msg']).to eq("The 'shell' agent is not available on choria://node1.example.com.")
+    end
+
+    it 'take the apply route when their path reaches the helper script through a symlink', unless: Bolt::Util.windows? do
+      stub_agents(target, %w[rpcutil openbolt_apply])
+      stub_apply_job(target => { stdout: '{"status":"ok"}' })
+
+      Dir.mktmpdir do |dir|
+        File.symlink(File.dirname(helper_path), File.join(dir, 'libexec'))
+        linked_task = make_apply_helper_task('apply_helpers::apply_catalog', File.join(dir, 'libexec', 'apply_catalog.rb'))
+
+        expect(transport.batch_task([target], linked_task, helper_arguments).first.value).to eq('status' => 'ok')
+      end
+    end
+
+    it "take the apply route through batch_task_with as 1 job with each target's own arguments" do
+      stub_agents([target, target2], %w[rpcutil openbolt_apply])
+      requests = stub_apply_job(target => { stdout: '{}' }, target2 => { stdout: '{}' })
+      mapping = { target => helper_arguments, target2 => helper_arguments.merge('catalog' => { 'name' => 'node2' }) }
+
+      transport.batch_task_with([target, target2], catalog_task, mapping)
+
+      expect(requests.select { |request| request[:action] == :run }.map { |request| request[:identities] })
+        .to eq([%w[node1.example.com node2.example.com]])
+      sent = requests.select { |request| request[:action] == :put && request[:name] == 'arguments' }
+                     .map { |request| [JSON.parse(Base64.strict_decode64(request[:data]))['catalog'], request[:identities]] }
+      expect(sent).to eq([[{ 'name' => 'node1' }, ['node1.example.com']], [{ 'name' => 'node2' }, ['node2.example.com']]])
+    end
+
+    it 'take the apply route through run_task as the remote transport calls it for a target proxied through Choria' do
+      stub_agents(target, %w[rpcutil openbolt_apply])
+      stub_apply_job(target => { stdout: '{"status":"ok"}' })
+      proxied_target = inventory.get_target('remote://device.example.com')
+      arguments = helper_arguments.merge('_target' => proxied_target.to_h.compact)
+
+      expect(transport.run_task(target, catalog_task.remote_instance, arguments).value).to eq('status' => 'ok')
     end
   end
 end
