@@ -16,3 +16,7 @@ mod 'mcollective_agent_shell',
   git: 'https://github.com/choria-plugins/shell-agent',
   ref: '1.2.1'
 mod 'overlookinfra-mcollective_agent_file_transfer', :latest
+# The agent has no release yet, so the suite names the commit that it tests.
+mod 'mcollective_agent_openbolt_apply',
+  git: 'https://github.com/overlookinfra/openbolt_apply-agent',
+  ref: '5ea39cff18c855d38a564c31cde2610087762248'
