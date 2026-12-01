@@ -42,8 +42,8 @@ describe Bolt::Transport::Choria do
   end
 
   describe '#provided_features' do
-    it 'includes shell and powershell' do
-      expect(transport.provided_features).to eq(%w[shell powershell])
+    it 'includes shell, powershell, and puppet-agent' do
+      expect(transport.provided_features).to eq(%w[shell powershell puppet-agent])
     end
   end
 
