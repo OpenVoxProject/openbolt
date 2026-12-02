@@ -279,6 +279,7 @@ module Bolt
 end
 
 require_relative 'choria/agent_discovery'
+require_relative 'choria/apply/arguments'
 require_relative 'choria/bolt_tasks'
 require_relative 'choria/client'
 require_relative 'choria/command_builders'
