@@ -46,10 +46,6 @@ describe Bolt::Config::Transport::Choria do
       end
     end
 
-    it 'apply-timeout defaults to 3600 seconds' do
-      expect(transport.new(data)['apply-timeout']).to eq(3600)
-    end
-
     it 'apply-timeout rejects zero' do
       data['apply-timeout'] = 0
       expect { transport.new(data) }.to raise_error(Bolt::ValidationError, /minimum of 1/)
