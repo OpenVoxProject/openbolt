@@ -65,7 +65,7 @@ describe Bolt::Transport::Choria do
       expect(arguments[:logger]).to be(transport.logger)
     end
 
-    it 'passes no sizes and no timeout without the options, so the library\'s own defaults apply' do
+    it 'passes the default sizes and timeout without the options' do
       inventory.set_config(target, %w[choria rpc-timeout], 45)
 
       transport.batch_upload([target], source, destination)

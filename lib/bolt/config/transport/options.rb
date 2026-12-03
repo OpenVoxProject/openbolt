@@ -128,6 +128,7 @@ module Bolt
             minimum: 1,
             maximum: CHORIA_MAX_TIMEOUT,
             _plugin: true,
+            _default: 300,
             _example: 600
           },
           "message-data-size" => {
@@ -137,6 +138,7 @@ module Bolt
                          "the broker's 1 MiB message limit.",
             minimum: 1,
             _plugin: true,
+            _default: 512,
             _example: 256
           },
           "upload-batch-size" => {
@@ -145,6 +147,7 @@ module Bolt
                          "files of an apply block. Default is 256.",
             minimum: 1,
             _plugin: true,
+            _default: 256,
             _example: 100
           },
           "connect-timeout" => {

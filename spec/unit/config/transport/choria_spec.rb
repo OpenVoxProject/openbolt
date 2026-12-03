@@ -55,10 +55,6 @@ describe Bolt::Config::Transport::Choria do
       expect { transport.new(data) }.to raise_error(Bolt::ValidationError, /minimum of 1/)
     end
 
-    it 'file-transfer-timeout has no default, so the library\'s own wait applies' do
-      expect(transport.new(data)['file-transfer-timeout']).to be_nil
-    end
-
     it 'file-transfer-timeout rejects zero' do
       data['file-transfer-timeout'] = 0
       expect { transport.new(data) }.to raise_error(Bolt::ValidationError, /minimum of 1/)
@@ -74,17 +70,9 @@ describe Bolt::Config::Transport::Choria do
       expect { transport.new(data) }.not_to raise_error
     end
 
-    it 'message-data-size has no default, so the library sizes messages from the broker limit' do
-      expect(transport.new(data)['message-data-size']).to be_nil
-    end
-
     it 'upload-batch-size rejects zero' do
       data['upload-batch-size'] = 0
       expect { transport.new(data) }.to raise_error(Bolt::ValidationError, /minimum of 1/)
-    end
-
-    it 'upload-batch-size has no default, so the library\'s own batch size applies' do
-      expect(transport.new(data)['upload-batch-size']).to be_nil
     end
 
     it 'brokers accepts a string' do
