@@ -47,14 +47,19 @@ module Bolt
             unknown = []
             begin
               helper = File.binread(@transport.select_implementation(first_target, task)['path'])
-              files = Arguments.new(capable.to_h { |target| [target, @transport.unwrap_sensitive_args(arguments_by_target[target])] })
+              files = Arguments.new(@transport, arguments_by_target.slice(*capable))
               # The helper and the plugins are the same for every target. The
-              # arguments go once to each group of targets that share them.
+              # arguments go once to each group of targets that share them. An
+              # apply block has one group per target, so the pending targets go
+              # into a set once.
               failures.merge!(sender.put(pending, job, 'helper', helper))
               pending -= failures.keys
               failures.merge!(sender.put(pending, job, 'plugins', files.plugins))
               pending -= failures.keys
-              files.groups.each { |json, group| failures.merge!(sender.put(group & pending, job, 'arguments', json)) }
+              sendable = pending.to_set
+              files.each_group do |json, group|
+                failures.merge!(sender.put(group.select { |target| sendable.include?(target) }, job, 'arguments', json))
+              end
               pending -= failures.keys
 
               # Set before the run request. If it were set after, an error raised
