@@ -71,9 +71,10 @@ RSpec.configure do |config|
     # Ignore local bolt-project.yaml files
     allow(Bolt::Project).to receive(:create_project)
       .and_call_original
+    @default_project_dir = Dir.mktmpdir
     allow(Bolt::Project).to receive(:create_project)
       .with('.')
-      .and_return(Bolt::Project.create_project(Dir.mktmpdir))
+      .and_return(Bolt::Project.create_project(@default_project_dir))
 
     # Ignore user's known hosts and ssh config files
     conf = { user_known_hosts_file: '/dev/null/', global_known_hosts_file: '/dev/null' }
@@ -85,6 +86,7 @@ RSpec.configure do |config|
     Bolt::Logger.stream    = nil
     Bolt::Logger.analytics = nil
     YARD::Registry.clear if defined?(YARD::Registry)
+    FileUtils.rm_rf(@default_project_dir)
   end
 
   # This will be default in future rspec, leave it on
