@@ -566,6 +566,20 @@ describe Bolt::Transport::Choria do
         runner.run_command(target, "rm -rf #{job_directory}")
       end
 
+      it 'runs the apply on both nodes as 1 job, which leaves the same job directory on each when cleanup is off' do
+        jobs_before = [target, second_target].map { |node| job_directories(node) }
+        results = run_apply_plan('file', [target, second_target], params: { 'path' => path, 'content' => "kept\n" },
+                                                                  config: { 'cleanup' => false })
+
+        expect(results).to contain_exactly(include('target' => target.name, 'status' => 'success'),
+                                           include('target' => second_target.name, 'status' => 'success'))
+        kept_jobs = [target, second_target].zip(jobs_before).map { |node, node_jobs_before| job_directories(node) - node_jobs_before }
+        expect(kept_jobs.map(&:size)).to eq([1, 1])
+        expect(kept_jobs.last).to eq(kept_jobs.first)
+        job_directory = File.join(job_root, kept_jobs.first.first)
+        runner.batch_command([target, second_target], "rm -rf #{job_directory}")
+      end
+
       it 'applies a catalog larger than message-data-size' do
         # The catalog contains the content, so it takes several requests of 1 KiB
         content = "A line that takes the catalog past 1 KiB\n" * 100
