@@ -265,5 +265,145 @@ describe Bolt::Applicator do
       promises.each(&:execute)
       t.join
     end
+
+    context 'with targets of the Choria transport' do
+      let(:targets) { inventory.get_targets(%w[choria://node1 choria://node2 choria://node3]) }
+      let(:failing_targets) { [] }
+      let(:batch_task_with_calls) { Concurrent::Array.new }
+      let(:published_events) { Concurrent::Array.new }
+
+      def catalog_for(target)
+        { 'resources' => [], 'name' => target.name }
+      end
+
+      before(:each) do
+        allow(applicator).to receive(:compile) do |target, _scope|
+          raise 'Something weird happened' if failing_targets.include?(target)
+
+          catalog_for(target)
+        end
+        allow_any_instance_of(Bolt::Transport::Choria).to receive(:batches) { |_transport, choria_targets| [choria_targets] }
+        allow_any_instance_of(Bolt::Transport::Choria)
+          .to receive(:batch_task_with) do |_transport, batch, _task, target_mapping, options, &callback|
+            batch_task_with_calls << { targets: batch, target_mapping: target_mapping, options: options.dup }
+            batch.map do |batch_target|
+              result = Bolt::Result.new(batch_target, value: report)
+              callback.call(type: :node_result, result: result)
+              result
+            end
+          end
+        allow(executor).to receive(:publish_event) { |event| published_events << event }
+      end
+
+      it 'applies the catalogs of all targets in 1 batch_task_with call and publishes and returns an apply result for each target' do
+        resultset = applicator.apply([targets, '_noop' => true, '_catch_errors' => true], :body, scope)
+
+        expect(batch_task_with_calls.length).to eq(1)
+        expect(batch_task_with_calls.first[:targets]).to match_array(targets)
+        target_mapping = batch_task_with_calls.first[:target_mapping]
+        expect(target_mapping.keys).to match_array(targets)
+        target_mapping.each do |mapped_target, arguments|
+          expect(arguments['catalog'].unwrap).to eq(catalog_for(mapped_target))
+          expect(arguments).to include('_task' => 'apply_helpers::apply_catalog', '_noop' => true)
+        end
+
+        published_results = published_events.select { |event| event[:type] == :node_result }.map { |event| event[:result] }
+        [published_results, resultset.results].each do |results|
+          expect(results.map(&:target)).to match_array(targets)
+          results.each do |result|
+            expect(result).to be_a(Bolt::ApplyResult)
+            expect(result.catalog).to eq(catalog_for(result.target))
+          end
+        end
+      end
+
+      it 'calls batch_task for an SSH target and batch_task_with once for the Choria targets, with the same task arguments ' \
+         'apart from the catalog, and returns a successful result for each target' do
+        ssh_target = inventory.get_target('ssh://node4')
+        ssh_calls = Concurrent::Array.new
+        allow_any_instance_of(Bolt::Transport::SSH).to receive(:batch_task) do |_transport, batch, _task, arguments|
+          ssh_calls << { targets: batch, arguments: arguments }
+          Bolt::Result.new(batch.first, value: report)
+        end
+
+        resultset = applicator.apply([[ssh_target] + targets, '_noop' => true, '_catch_errors' => true], :body, scope)
+
+        expect(ssh_calls.map { |ssh_call| ssh_call[:targets] }).to eq([[ssh_target]])
+        expect(batch_task_with_calls.map { |batch_call| batch_call[:targets] }).to match([match_array(targets)])
+        batch_task_with_calls.first[:target_mapping].each_value do |arguments|
+          expect(arguments.except('catalog')).to eq(ssh_calls.first[:arguments].except('catalog'))
+        end
+        expect(resultset.targets).to match_array([ssh_target] + targets)
+        expect(resultset).to be_ok
+      end
+
+      it 'returns the compile error of every target and makes no batch_task_with call when every compile fails' do
+        allow(applicator).to receive(:compile).and_raise('Something weird happened')
+
+        resultset = applicator.apply([targets, '_catch_errors' => true], :body, scope)
+
+        expect(batch_task_with_calls).to be_empty
+        expect(resultset.targets).to match_array(targets)
+        expect(resultset.map { |result| result.error_hash['msg'] }).to all(match(/Something weird happened/))
+      end
+
+      context 'when the compile of the first target fails' do
+        let(:failing_targets) { targets.first(1) }
+
+        it 'returns and publishes the compile error of that target and applies the catalogs of the other targets without it' do
+          resultset = applicator.apply([targets, '_catch_errors' => true], :body, scope)
+
+          failed_result = resultset.find(failing_targets.first.name)
+          expect(failed_result.error_hash['msg']).to match(/Something weird happened/)
+          expect(published_events).to include(type: :node_result, result: failed_result)
+          expect(batch_task_with_calls.map { |batch_call| batch_call[:targets] }).to match([match_array(targets.drop(1))])
+          expect(resultset.ok_set.targets).to match_array(targets.drop(1))
+        end
+
+        it 'returns the compile error of that target and the error of batch_task_with for the other targets when batch_task_with raises' do
+          allow_any_instance_of(Bolt::Transport::Choria).to receive(:batch_task_with).and_raise('The transport failed')
+
+          resultset = applicator.apply([targets, '_catch_errors' => true], :body, scope)
+
+          expect(resultset.find(failing_targets.first.name).error_hash['msg']).to match(/Something weird happened/)
+          expect(targets.drop(1).map { |target| resultset.find(target.name).error_hash['msg'] })
+            .to all(match(/The transport failed/))
+        end
+      end
+
+      it 'makes 1 batch_task_with call for each batch of the transport, with the targets of that batch' do
+        allow_any_instance_of(Bolt::Transport::Choria)
+          .to receive(:batches) { |_transport, choria_targets| [choria_targets.first(2), choria_targets.drop(2)] }
+
+        resultset = applicator.apply([targets, '_catch_errors' => true], :body, scope)
+
+        expect(batch_task_with_calls.map { |batch_call| batch_call[:targets] })
+          .to contain_exactly(targets.first(2), targets.drop(2))
+        expect(resultset.ok_set.targets).to match_array(targets)
+      end
+
+      it 'passes the run_as default of the executor in the options of batch_task_with' do
+        executor.run_as = 'root'
+
+        applicator.apply([targets, '_catch_errors' => true], :body, scope)
+
+        expect(batch_task_with_calls.first[:options]).to include(run_as: 'root')
+      end
+    end
+
+    it 'calls batch_task once per target for targets of the pcp transport, whose batch_task_with raises' do
+      targets = inventory.get_targets(%w[pcp://node1 pcp://node2])
+      allow(applicator).to receive(:compile).and_return(ast)
+      batch_task_batches = Concurrent::Array.new
+      allow_any_instance_of(Bolt::Transport::Orch).to receive(:batch_task) do |_transport, batch|
+        batch_task_batches << batch
+        Bolt::Result.new(batch.first, value: report)
+      end
+
+      resultset = applicator.apply([targets, '_catch_errors' => true], :body, scope)
+
+      expect(batch_task_batches).to match_array(targets.zip)
+      expect(resultset).to be_ok
+    end
   end
 end

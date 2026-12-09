@@ -174,19 +174,21 @@ module Bolt
         results
       end
 
-      # Override batch_task_with for per-target arguments. Only called
-      # from the run_task_with Puppet plan function (no CLI or Ruby API
-      # path uses this). Discovery is batched upfront, but execution is
-      # sequential per-target because MCollective RPC calls send the
-      # same arguments to all targets. A future optimization could batch
-      # the download/infra-setup/polling steps while keeping only the
+      # Override batch_task_with for per-target arguments. The Applicator
+      # calls it with the apply helper task and the catalogs of a batch,
+      # which run as one job through the apply route. Every other task
+      # comes from the run_task_with Puppet plan function (no CLI or Ruby
+      # API path uses this). For those, discovery is batched upfront, but
+      # execution is sequential per-target because MCollective RPC calls
+      # send the same arguments to all targets. A future optimization could
+      # batch the download/infra-setup/polling steps while keeping only the
       # start step per-target.
       #
-      # THIS IS NOT YET READY FOR PRODUCTION. The API is stable, but we don't
-      # yet have full plan support and this runs the task sequentially across
-      # targets, which is very inefficient. It had to be implemented now, though,
-      # in order to prevent the assert_batch_size_one from the Base interface
-      # from blowing things up.
+      # THIS IS NOT YET READY FOR PRODUCTION FOR THOSE OTHER TASKS. The API
+      # is stable, but this runs the task sequentially across targets, which
+      # is very inefficient. It had to be implemented now, though, in order
+      # to prevent the assert_batch_size_one from the Base interface from
+      # blowing things up.
       #
       # @param targets [Array<Bolt::Target>] Targets in a single collective batch
       # @param task [Bolt::Task] Task to execute

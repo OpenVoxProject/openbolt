@@ -258,6 +258,13 @@ describe "BoltSpec::Plans" do
       expect(result.value.class).to eq(Bolt::ResultSet)
     end
 
+    it 'runs on targets of the Choria transport' do
+      allow_apply
+      result = run_plan(plan_name, 'nodes' => %w[choria://foo choria://bar])
+      expect(result).to be_ok
+      expect(result.value.names).to eq(%w[choria://foo choria://bar])
+    end
+
     it 'fails' do
       result = run_plan(plan_name, 'nodes' => targets)
       expect(result).not_to be_ok
