@@ -265,47 +265,22 @@ module Bolt
           end
         end
 
-        result_promises = targets.zip(futures).flat_map do |target, future|
+        # The Choria transport takes all targets of a batch in one call, each
+        # with its own catalog. Every other transport takes one target per call.
+        batched, single = targets.zip(futures).partition { |target, _future| target.transport == 'choria' }
+
+        result_promises = single.flat_map do |target, future|
           @executor.queue_execute([target]) do |transport, batch|
-            @executor.with_node_logging("Applying manifest block", batch) do
-              catalog = future.value
-              if future.rejected?
-                batch.map do |batch_target|
-                  # If an unhandled exception occurred, wrap it in an ApplyError
-                  error = if future.reason.is_a?(Bolt::ApplyError)
-                            future.reason
-                          else
-                            Bolt::ApplyError.new(batch_target, future.reason.message)
-                          end
-
-                  result = Bolt::ApplyResult.new(batch_target, error: error.to_h)
-                  @executor.publish_event(type: :node_result, result: result)
-                  result
-                end
-              else
-                arguments = {
-                  'catalog' => Puppet::Pops::Types::PSensitiveType::Sensitive.new(catalog),
-                  'plugins' => Puppet::Pops::Types::PSensitiveType::Sensitive.new(plugins),
-                  'apply_settings' => @apply_settings,
-                  # This should just be boltlib and modules dirs shipped with bolt packages
-                  # The apply_catalog task uses them to load core types if they exist
-                  'bolt_builtin_content' => @modulepath - @plugin_dirs,
-                  '_task' => catalog_apply_task.name,
-                  '_noop' => options[:noop]
-                }
-
-                callback = proc do |event|
-                  if event[:type] == :node_result
-                    event = event.merge(result: ApplyResult.from_task_result(event[:result], catalog))
-                  end
-                  @executor.publish_event(event)
-                end
-                # Respect the run_as default set on the executor
-                options[:run_as] = @executor.run_as if @executor.run_as && !options.key?(:run_as)
-
-                results = transport.batch_task(batch, catalog_apply_task, arguments, options, &callback)
-                Array(results).map { |result| ApplyResult.from_task_result(result, catalog) }
-              end
+            apply_batch({ target => future }, options) do |arguments, callback|
+              transport.batch_task(batch, catalog_apply_task, arguments[target], options, &callback)
+            end
+          end
+        end
+        unless batched.empty?
+          batched_futures = batched.to_h
+          result_promises += @executor.queue_execute(batched_futures.keys) do |transport, batch|
+            apply_batch(batched_futures.slice(*batch), options) do |arguments, callback|
+              transport.batch_task_with(arguments.keys, catalog_apply_task, arguments, options, &callback)
             end
           end
         end
@@ -322,6 +297,67 @@ module Bolt
       end
 
       r
+    end
+
+    # Applies the compiled catalogs of one batch of targets. The block gets the
+    # task arguments of each target whose catalog compiled and the callback for
+    # the transport's events, and makes the transport's call.
+    #
+    # @param futures [Hash{Bolt::Target => Concurrent::Future}] The catalog compile of each target of the batch
+    # @param options [Hash] The options of the apply
+    # @return [Array<Bolt::Result>] The result of each target
+    private def apply_batch(futures, options)
+      @executor.with_node_logging("Applying manifest block", futures.keys) do
+        rejected, compiled = futures.partition { |_target, future| future.wait.rejected? }
+        failures = rejected.map do |target, future|
+          # If an unhandled exception occurred, wrap it in an ApplyError
+          error = if future.reason.is_a?(Bolt::ApplyError)
+                    future.reason
+                  else
+                    Bolt::ApplyError.new(target, future.reason.message)
+                  end
+
+          result = Bolt::ApplyResult.new(target, error: error.to_h)
+          @executor.publish_event(type: :node_result, result: result)
+          result
+        end
+        next failures if compiled.empty?
+
+        catalogs = compiled.to_h { |target, future| [target, future.value] }
+        arguments = catalogs.transform_values do |catalog|
+          {
+            'catalog' => Puppet::Pops::Types::PSensitiveType::Sensitive.new(catalog),
+            'plugins' => Puppet::Pops::Types::PSensitiveType::Sensitive.new(plugins),
+            'apply_settings' => @apply_settings,
+            # This should just be boltlib and modules dirs shipped with bolt packages
+            # The apply_catalog task uses them to load core types if they exist
+            'bolt_builtin_content' => @modulepath - @plugin_dirs,
+            '_task' => catalog_apply_task.name,
+            '_noop' => options[:noop]
+          }
+        end
+
+        callback = proc do |event|
+          if event[:type] == :node_result
+            event = event.merge(result: ApplyResult.from_task_result(event[:result], catalogs[event[:result].target]))
+          end
+          @executor.publish_event(event)
+        end
+        # Respect the run_as default set on the executor
+        options[:run_as] = @executor.run_as if @executor.run_as && !options.key?(:run_as)
+
+        results = yield(arguments, callback)
+        failures + Array(results).map { |result| ApplyResult.from_task_result(result, catalogs[result.target]) }
+      rescue StandardError => e
+        # The executor gives an error that leaves this block to every target of
+        # the batch, and a target whose compile failed would lose its compile
+        # error. So in a batch with failed compiles, the error becomes the result
+        # of the targets whose catalogs compiled.
+        raise unless failures&.any?
+
+        @logger.warn(e)
+        failures + catalogs.keys.map { |target| Bolt::Result.from_exception(target, e) }
+      end
     end
 
     def plugins
