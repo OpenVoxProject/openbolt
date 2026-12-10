@@ -130,8 +130,7 @@ module Bolt
       end
 
       # Override batch_task to handle multiple targets in one thread using the RPC.
-      # Implementation grouping (mixed-platform support) is handled internally
-      # by run_task_via_bolt_tasks and run_task_via_shell.
+      # Every target gets the same arguments. See batch_task_with.
       #
       # @param targets [Array<Bolt::Target>] Targets in a single collective batch
       # @param task [Bolt::Task] Task to execute
@@ -141,10 +140,29 @@ module Bolt
       # @param callback [Proc] Called with :node_start and :node_result events
       # @return [Array<Bolt::Result>] Results for all targets (successes and failures)
       def batch_task(targets, task, arguments, options = {}, position = [], &callback)
+        batch_task_with(targets, task, targets.to_h { |target| [target, arguments] }, options, position, &callback)
+      end
+
+      # Override batch_task_with to run a task on all targets of a collective
+      # batch at once, each target with its own arguments. The Applicator
+      # calls it with the apply helper task and the catalogs of a batch,
+      # which run as one job through the apply route. Every other task comes
+      # from batch_task or from the run_task_with Puppet plan function, and
+      # runs through the agent that task-agent names. Implementation
+      # grouping (mixed-platform support) and the grouping of targets with
+      # equal arguments are handled internally by run_task_via_bolt_tasks
+      # and run_task_via_shell.
+      #
+      # @param targets [Array<Bolt::Target>] Targets in a single collective batch
+      # @param task [Bolt::Task] Task to execute
+      # @param target_mapping [Hash{Bolt::Target => Hash}] Per-target argument hashes
+      # @param options [Hash] Execution options, supports :run_as
+      # @param position [Array] Positional info for result tracking
+      # @param callback [Proc] Called with :node_start and :node_result events
+      # @return [Array<Bolt::Result>] Results for all targets (successes and failures)
+      def batch_task_with(targets, task, target_mapping, options = {}, position = [], &callback)
         # OpenBolt's apply helper tasks take the apply route whatever task-agent says.
-        if apply_helper?(task)
-          return Apply::Run.new(self).run(targets, task, targets.to_h { |target| [target, arguments] }, options, position, callback)
-        end
+        return Apply::Run.new(self).run(targets, task, target_mapping, options, position, callback) if apply_helper?(task)
 
         chosen_agent = targets.first.options['task-agent'] || 'bolt_tasks'
         result_opts = { action: 'task', name: task.name, position: position }
@@ -156,13 +174,18 @@ module Bolt
         logger.debug { "Task #{task.name} routing: agent: #{chosen_agent}, #{capable.size} capable / #{targets.size - capable.size} incapable" }
 
         unless capable.empty?
-          arguments = unwrap_sensitive_args(arguments)
+          # batch_task gives every target the same arguments object, which is unwrapped once
+          unwrapped = {}.compare_by_identity
+          unwrapped_by_target = capable.to_h do |target|
+            arguments = target_mapping[target]
+            [target, unwrapped[arguments] ||= unwrap_sensitive_args(arguments)]
+          end
 
           results += case chosen_agent
                      when 'bolt_tasks'
-                       run_task_via_bolt_tasks(capable, task, arguments, result_opts, &callback)
+                       run_task_via_bolt_tasks(capable, task, unwrapped_by_target, result_opts, &callback)
                      when 'shell'
-                       run_task_via_shell(capable, task, arguments, result_opts, &callback)
+                       run_task_via_shell(capable, task, unwrapped_by_target, result_opts, &callback)
                      else
                        raise Bolt::Error.new(
                          "Unsupported task-agent '#{chosen_agent}'",
@@ -171,50 +194,6 @@ module Bolt
                      end
         end
 
-        results
-      end
-
-      # Override batch_task_with for per-target arguments. The Applicator
-      # calls it with the apply helper task and the catalogs of a batch,
-      # which run as one job through the apply route. Every other task
-      # comes from the run_task_with Puppet plan function (no CLI or Ruby
-      # API path uses this). For those, discovery is batched upfront, but
-      # execution is sequential per-target because MCollective RPC calls
-      # send the same arguments to all targets. A future optimization could
-      # batch the download/infra-setup/polling steps while keeping only the
-      # start step per-target.
-      #
-      # THIS IS NOT YET READY FOR PRODUCTION FOR THOSE OTHER TASKS. The API
-      # is stable, but this runs the task sequentially across targets, which
-      # is very inefficient. It had to be implemented now, though, in order
-      # to prevent the assert_batch_size_one from the Base interface from
-      # blowing things up.
-      #
-      # @param targets [Array<Bolt::Target>] Targets in a single collective batch
-      # @param task [Bolt::Task] Task to execute
-      # @param target_mapping [Hash{Bolt::Target => Hash}] Per-target argument hashes
-      # @param options [Hash] Execution options (passed through from Base)
-      # @param position [Array] Positional info for result tracking
-      # @param callback [Proc] Called with :node_start and :node_result events
-      # @return [Array<Bolt::Result>] Results for all targets
-      def batch_task_with(targets, task, target_mapping, options = {}, position = [], &callback)
-        # The apply route runs one job for all targets, each with its own arguments.
-        return Apply::Run.new(self).run(targets, task, target_mapping, options, position, callback) if apply_helper?(task)
-
-        # Pre-warm the agent cache so individual batch_task calls are cache hits.
-        # A target that did not answer has no cache entry, and batch_task would
-        # discover it again and wait out the timeout again, so it gets its
-        # error here instead.
-        configure_client(targets.first)
-        discovery_failures = discover_agents(targets)
-        discovered, silent = targets.partition { |target| discovered?(target) }
-
-        silent_errors = silent.to_h { |target| [target, discovery_failures[target] || undiscovered_error(target)] }
-        silent.each { |target| callback&.call(type: :node_start, target: target) }
-        results = emit_results(silent_errors, action: 'task', name: task.name, position: position, &callback)
-        discovered.each do |target|
-          results += batch_task([target], task, target_mapping[target], options, position, &callback)
-        end
         results
       end
 
