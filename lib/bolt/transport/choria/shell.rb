@@ -177,11 +177,11 @@ module Bolt
       #
       # @param targets [Array<Bolt::Target>] Targets that have the shell agent
       # @param task [Bolt::Task] Task to execute
-      # @param arguments [Hash] Task parameter names to values
+      # @param arguments_by_target [Hash{Bolt::Target => Hash}] Task parameter names to values for each target
       # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
       # @param callback [Proc] Called with :node_start and :node_result events
       # @return [Array<Bolt::Result>] Results for all targets
-      def run_task_via_shell(targets, task, arguments, result_opts, &callback)
+      def run_task_via_shell(targets, task, arguments_by_target, result_opts, &callback)
         logger.debug { "Running task #{task.name} via shell agent on #{target_count(targets)}" }
         groups, results = group_by_implementation(targets, task, result_opts, &callback)
         all_pending = {}
@@ -199,7 +199,7 @@ module Bolt
           uploads = groups.map do |implementation, impl_targets|
             tmpdir = generate_tmpdir_path(impl_targets.first)
             cleanup_entries << { targets: impl_targets, tmpdir: tmpdir }
-            ready_targets, upload_results = upload_task(impl_targets, task, implementation, tmpdir, arguments,
+            ready_targets, upload_results = upload_task(impl_targets, task, implementation, tmpdir, arguments_by_target,
                                                         result_opts, &callback)
             results += upload_results
             [ready_targets, tmpdir]
@@ -228,22 +228,22 @@ module Bolt
         results
       end
 
-      # Upload task files for one implementation group, build the task
-      # command, and upload it to the run file of the targets. Nothing is
-      # started.
+      # Upload task files for one implementation group, build the command of
+      # each group of targets with equal arguments, and then upload each
+      # command to the run file of its targets. The task files go to all
+      # targets of the implementation. Nothing is started.
       #
       # @param targets [Array<Bolt::Target>] Targets sharing the same implementation
       # @param task [Bolt::Task] Task being executed
       # @param implementation [Hash] Task implementation with 'path', 'name', 'input_method', 'files' keys
       # @param tmpdir [String] Remote tmpdir path to create, which the caller cleans up
-      # @param arguments [Hash] Task parameter names to values
+      # @param arguments_by_target [Hash{Bolt::Target => Hash}] Task parameter names to values for each target
       # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
       # @param callback [Proc] Called with :node_start and :node_result events
       # @return [Array] 2-element array:
       #   - [Array<Bolt::Target>] Targets that have their run file and are ready to start
       #   - [Array<Bolt::Result>] Error results for the targets that failed a step
-      def upload_task(targets, task, implementation, tmpdir, arguments, result_opts, &callback)
-        arguments = arguments.dup
+      def upload_task(targets, task, implementation, tmpdir, arguments_by_target, result_opts, &callback)
         executable = implementation['path']
         input_method = implementation['input_method']
         extra_files = implementation['files']
@@ -269,7 +269,6 @@ module Bolt
         # tmpdir, and _installdir is set so the task can find them.
         # Simple tasks go directly in tmpdir with no _installdir.
         if active_targets.any? && extra_files.any?
-          arguments['_installdir'] = tmpdir
           task_dir = join_path(first_target, tmpdir, task.tasks_dir)
 
           # Create subdirectories for the task and its dependencies
@@ -299,18 +298,22 @@ module Bolt
           failed_results += stage_results
         end
 
+        # Each group of targets with equal arguments gets its own command in
+        # the run file. A target belongs to one group, so all groups use the
+        # same run file path.
         run_file = run_file_path(first_target, tmpdir)
-        if active_targets.any?
-          full_cmd = build_task_command(first_target, remote_task_path, arguments, input_method,
-                                        first_target.options['interpreters'])
-          # build_task_command pipes the task input into the task for these methods
-          pipeline = Bolt::Task::STDIN_METHODS.include?(input_method)
-          active_targets, run_file_results = stage_run_file(active_targets, first_target, full_cmd, run_file,
+        # build_task_command pipes the task input into the task for these methods
+        pipeline = Bolt::Task::STDIN_METHODS.include?(input_method)
+        ready_targets = active_targets.group_by { |target| arguments_by_target[target] }.flat_map do |arguments, arguments_targets|
+          arguments = arguments.merge('_installdir' => tmpdir) if extra_files.any?
+          command = build_task_command(first_target, remote_task_path, arguments, input_method, first_target.options['interpreters'])
+          staged_targets, run_file_results = stage_run_file(arguments_targets, first_target, command, run_file,
                                                             result_opts, pipeline: pipeline, &callback)
           failed_results += run_file_results
+          staged_targets
         end
 
-        [active_targets, failed_results]
+        [ready_targets, failed_results]
       end
 
       # Upload an executable to the same path on the targets and make it

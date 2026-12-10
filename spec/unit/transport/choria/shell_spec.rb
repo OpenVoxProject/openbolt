@@ -975,6 +975,47 @@ describe Bolt::Transport::Choria do
       expect(started).to eq(['node1.example.com'])
     end
 
+    it 'stages the task and starts it once for targets with different arguments, each with its own run file' do
+      stub_agents([target, target2], %w[rpcutil shell])
+      inventory.set_config(target2, %w[choria task-agent], 'shell')
+      handles = { 'node1.example.com' => 'h1', 'node2.example.com' => 'h2' }
+      runs = []
+      allow(mock_rpc_client).to receive(:run) do |args|
+        identities = mock_rpc_client.options[:filter]['identity'].dup
+        runs << [args[:command], identities]
+        identities.map { |identity| make_shell_run_result(identity) }
+      end
+      starts = []
+      allow(mock_rpc_client).to receive(:start) do
+        starts << mock_rpc_client.options[:filter]['identity'].dup
+        starts.last.map { |identity| make_shell_start_result(identity, handle: handles[identity]) }
+      end
+      lists = []
+      allow(mock_rpc_client).to receive(:list) do
+        lists << mock_rpc_client.options[:filter]['identity'].dup
+        lists.last.map { |identity| make_shell_list_result(identity, handles[identity]) }
+      end
+      stub_shell_status({ target => { handle: 'h1', stdout: '{"result":"ok"}' },
+                          target2 => { handle: 'h2', stdout: '{"result":"ok"}' } })
+      both = %w[node1.example.com node2.example.com]
+
+      results = transport.batch_task_with([target, target2], task, { target => { 'param' => 'value1' }, target2 => { 'param' => 'value2' } })
+
+      expect(runs).to match([
+                              ['mkdir -m 700 /tmp/bolt-choria-test-uuid', both],
+                              [a_string_ending_with('| base64 -d > /tmp/bolt-choria-test-uuid/mytask.sh'), both],
+                              ['chmod u+x /tmp/bolt-choria-test-uuid/mytask.sh', both],
+                              [a_string_ending_with('| base64 -d > /tmp/bolt-choria-test-uuid/bolt_run.sh'), ['node1.example.com']],
+                              [a_string_ending_with('| base64 -d > /tmp/bolt-choria-test-uuid/bolt_run.sh'), ['node2.example.com']],
+                              ['rm -rf /tmp/bolt-choria-test-uuid', both]
+                            ])
+      run_files = runs[3..4].map { |command, _identities| uploaded_files([command])['/tmp/bolt-choria-test-uuid/bolt_run.sh'] }
+      expect(run_files).to match([include('PT_param=value1'), include('PT_param=value2')])
+      expect(starts).to eq([both])
+      expect(lists).to eq([both])
+      expect(results.map(&:value)).to eq([{ 'result' => 'ok' }] * 2)
+    end
+
     it 'starts the task on no target and removes both tmpdirs when a later implementation takes its input from env vars and a ' \
        'parameter name cannot be an env var' do
       stub_agents(target2, %w[rpcutil shell], os_family: 'windows')

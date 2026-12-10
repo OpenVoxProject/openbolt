@@ -9,21 +9,22 @@ module Bolt
       #
       # @param targets [Array<Bolt::Target>] Targets that have the bolt_tasks agent
       # @param task [Bolt::Task] Task to execute
-      # @param arguments [Hash] Task parameter names to values
+      # @param arguments_by_target [Hash{Bolt::Target => Hash}] Task parameter names to values for each target
       # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
       # @param callback [Proc] Called with :node_start and :node_result events
       # @return [Array<Bolt::Result>] Results for all targets
-      def run_task_via_bolt_tasks(targets, task, arguments, result_opts, &callback)
+      def run_task_via_bolt_tasks(targets, task, arguments_by_target, result_opts, &callback)
         logger.debug { "Running task #{task.name} via bolt_tasks agent on #{target_count(targets)}" }
         groups, results = group_by_implementation(targets, task, result_opts, &callback)
 
-        # Start all implementation groups. Each gets its own download +
-        # run_no_wait sequence. Tasks begin executing on nodes as soon as
-        # run_no_wait returns.
+        # Start all implementation groups. Each implementation gets one
+        # download and one run_no_wait for each group of targets with equal
+        # arguments. Tasks begin executing on nodes as soon as run_no_wait
+        # returns.
         task_ids = {}
         groups.each do |implementation, impl_targets|
           started_ids, start_results = download_and_start_task(impl_targets, task, implementation,
-                                                               arguments, result_opts, &callback)
+                                                               arguments_by_target, result_opts, &callback)
           results += start_results
           task_ids.merge!(started_ids)
         end
@@ -35,19 +36,20 @@ module Bolt
         results + emit_results(poll_task_status(task_ids, task, timeout), **result_opts, &callback)
       end
 
-      # Download task files from the server and start execution for one
-      # implementation group via bolt_tasks.download and bolt_tasks.run_no_wait.
+      # Download task files from the server for one implementation group via
+      # bolt_tasks.download, and start the task via bolt_tasks.run_no_wait
+      # once for each group of targets with equal arguments.
       #
       # @param targets [Array<Bolt::Target>] Targets sharing the same implementation
       # @param task [Bolt::Task] Task being executed
       # @param implementation [Hash] Task implementation with 'path', 'name', 'input_method', 'files' keys
-      # @param arguments [Hash] Task parameter names to values
+      # @param arguments_by_target [Hash{Bolt::Target => Hash}] Task parameter names to values for each target
       # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
       # @param callback [Proc] Called with :node_start and :node_result events
       # @return [Array] 2-element array:
       #   - [Hash{Bolt::Target => String}] The task ID of each target that started, empty when none did
       #   - [Array<Bolt::Result>] Error results for the targets that failed the download or did not start
-      def download_and_start_task(targets, task, implementation, arguments, result_opts, &callback)
+      def download_and_start_task(targets, task, implementation, arguments_by_target, result_opts, &callback)
         environment = targets.first.options['puppet-environment']
         input_method = implementation['input_method']
         impl_files = [{ 'name' => File.basename(implementation['name']), 'path' => implementation['path'] }] +
@@ -74,11 +76,36 @@ module Bolt
         end
         failed_results = emit_results(dl_errors, **result_opts, &callback)
         remaining = response[:responded].keys - dl_errors.keys
-        return [{}, failed_results] if remaining.empty?
 
-        # Start task execution
-        logger.debug { "Starting task #{task.name} on #{target_count(remaining)}" }
-        response = rpc_request('bolt_tasks', remaining, 'bolt_tasks.run_no_wait', accept_aborted: true) do |client|
+        # Start task execution. A run_no_wait request sends the same input
+        # to all of its targets.
+        task_ids = {}
+        remaining.group_by { |target| arguments_by_target[target] }.each do |arguments, arguments_targets|
+          started_ids, start_results = start_task(arguments_targets, task, input_method, file_specs_json, arguments,
+                                                  result_opts, &callback)
+          task_ids.merge!(started_ids)
+          failed_results += start_results
+        end
+
+        [task_ids, failed_results]
+      end
+
+      # Start the task via bolt_tasks.run_no_wait on targets that share the
+      # same arguments, emitting a result for each target that did not start.
+      #
+      # @param targets [Array<Bolt::Target>] Targets that downloaded the task files
+      # @param task [Bolt::Task] Task being executed
+      # @param input_method [String] The implementation's input method
+      # @param file_specs_json [String] The file specs of the download, as JSON
+      # @param arguments [Hash] Task parameter names to values, for every target
+      # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
+      # @param callback [Proc] Called with :node_result events
+      # @return [Array] 2-element array:
+      #   - [Hash{Bolt::Target => String}] The task ID of each target that started
+      #   - [Array<Bolt::Result>] Error results for the targets that did not start
+      def start_task(targets, task, input_method, file_specs_json, arguments, result_opts, &callback)
+        logger.debug { "Starting task #{task.name} on #{target_count(targets)}" }
+        response = rpc_request('bolt_tasks', targets, 'bolt_tasks.run_no_wait', accept_aborted: true) do |client|
           client.run_no_wait(task: task.name, input_method: input_method,
                              files: file_specs_json, input: arguments.to_json)
         end
@@ -93,7 +120,7 @@ module Bolt
             'bolt/choria-task-start-failed'
           )
         end
-        failed_results += emit_results(start_errors, **result_opts, &callback)
+        failed_results = emit_results(start_errors, **result_opts, &callback)
         started = response[:responded].except(*start_errors.keys)
 
         # Extract the shared task_id (all targets get the same one from
