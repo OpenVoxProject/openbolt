@@ -975,6 +975,38 @@ describe Bolt::Transport::Choria do
       expect(started).to eq(['node1.example.com'])
     end
 
+    it 'starts the task on no target and removes both tmpdirs when a later implementation takes its input from env vars and a ' \
+       'parameter name cannot be an env var' do
+      stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+      inventory.set_config(target2, %w[choria task-agent], 'shell')
+      # The Windows implementation builds its command, since it takes its input on stdin
+      stdin_and_env_task = Bolt::Task.new(
+        'mymod::crosstask',
+        { 'implementations' => [
+          { 'name' => 'crosstask.ps1', 'requirements' => ['powershell'], 'input_method' => 'stdin' },
+          { 'name' => 'crosstask.sh', 'requirements' => ['shell'], 'input_method' => 'environment' }
+        ] },
+        cross_platform_task.files
+      )
+      allow(File).to receive(:binread).with('/path/to/crosstask.ps1').and_return('Write-Output ok')
+      allow(File).to receive(:binread).with('/path/to/crosstask.sh').and_return(task_content)
+      runs = []
+      allow(mock_rpc_client).to receive(:run) do |args|
+        identities = mock_rpc_client.options[:filter]['identity'].dup
+        command = args[:command]
+        command = Base64.decode64(command.split.last).force_encoding('UTF-16LE').encode('UTF-8') if command.start_with?('powershell.exe ')
+        runs << [command, identities]
+        identities.map { |identity| make_shell_run_result(identity) }
+      end
+      expect(mock_rpc_client).not_to receive(:start)
+      # The Windows target comes first, so its implementation is the first group
+      expect { transport.batch_task([target2, target], stdin_and_env_task, { 'a;b' => 'value' }) }
+        .to raise_error(Bolt::Error) { |error| expect(error.kind).to eq('bolt/invalid-env-var-name') }
+      expect(runs.last(2)).to contain_exactly(["Remove-Item -Recurse -Force -Path 'C:\\Windows\\Temp\\bolt-choria-test-uuid'",
+                                               ['node2.example.com']],
+                                              ['rm -rf /tmp/bolt-choria-test-uuid', ['node1.example.com']])
+    end
+
     it 'sends no poll and does not sleep when no target gets past the mkdir' do
       stub_shell_run(stderr: 'no space', exitcode: 1)
       expect(mock_rpc_client).not_to receive(:start)
