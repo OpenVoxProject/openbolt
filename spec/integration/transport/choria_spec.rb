@@ -187,6 +187,15 @@ describe Bolt::Transport::Choria do
       end
     end
 
+    it 'runs a task on every node with the parameters of its own target' do
+      with_task_containing('tasks_test', "#!/bin/sh\nprintenv PT_message", 'environment', '.sh') do |task|
+        mapping = { target => { 'message' => 'hello' }, second_target => { 'message' => 'goodbye' } }
+        results = runner.batch_task_with([target, second_target], task, mapping)
+        expect(results.to_h { |result| [result.target.host, result.message.chomp] })
+          .to eq('choria_node1' => 'hello', 'choria_node2' => 'goodbye')
+      end
+    end
+
     it 'fails only the node without the agent and reports an event for each target' do
       events = []
       results = runner.batch_command([target, target_without_agents], 'echo hello') { |event| events << event }
@@ -430,6 +439,15 @@ describe Bolt::Transport::Choria do
       expect(results.to_h { |result| [result.target.host, result.message.chomp] })
         .to eq('choria_node1' => 'choria_node1 got passed the message: hello',
                'choria_node2' => 'choria_node2 got passed the message: hello')
+    end
+
+    it 'runs a task that every node downloads from the server, with the parameters of its own target' do
+      mapping = { target => { 'message' => 'hello' }, second_target => { 'message' => 'goodbye' } }
+      results = runner.batch_task_with([target, second_target], pal.get_task('sample::echo'), mapping)
+
+      expect(results.to_h { |result| [result.target.host, result.message.chomp] })
+        .to eq('choria_node1' => 'choria_node1 got passed the message: hello',
+               'choria_node2' => 'choria_node2 got passed the message: goodbye')
     end
 
     it 'passes the parameters of a task on stdin' do
