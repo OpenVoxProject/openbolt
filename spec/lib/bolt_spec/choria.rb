@@ -94,6 +94,38 @@ module BoltSpec
                       })
     end
 
+    # --- bolt_tasks stub helpers ---
+
+    # Answers every bolt_tasks action as nodes that download and start the
+    # task, and returns the list that records each request with its action
+    # and the identities it went to. Each run_no_wait request answers with a
+    # task id of its own, task-1 for the first. task_status reports the task
+    # as completed on every node it asks, unless a block is given, which gets
+    # the request and its identities and returns the replies.
+    #
+    #   requests = stub_bolt_tasks_job
+    #   stub_bolt_tasks_job { |_request, identities| identities.map { |identity| make_task_status_result(identity, completed: false) } }
+    def stub_bolt_tasks_job
+      requests = []
+      starts = 0
+      %i[download run_no_wait task_status].each do |action|
+        allow(mock_rpc_client).to receive(action) do |**request|
+          identities = mock_rpc_client.options[:filter]['identity'].dup
+          requests << request.merge(action: action, identities: identities)
+          case action
+          when :download
+            identities.map { |identity| make_download_result(identity) }
+          when :run_no_wait
+            starts += 1
+            identities.map { |identity| make_task_run_result(identity, task_id: "task-#{starts}") }
+          else
+            block_given? ? yield(request, identities) : identities.map { |identity| make_task_status_result(identity) }
+          end
+        end
+      end
+      requests
+    end
+
     # --- shell agent result builders ---
 
     def make_shell_run_result(sender, stdout: '', stderr: '', exitcode: 0)

@@ -4,9 +4,10 @@ module Bolt
   module Transport
     class Choria
       # Polling interval between rounds, used by the polling loops of the
-      # task, shell, and apply routes. Each round makes one batched RPC call
-      # regardless of target count, so a 1-second interval balances
-      # responsiveness against broker load.
+      # task, shell, and apply routes. A round makes one batched RPC call
+      # regardless of target count, or one for each task ID through
+      # bolt_tasks, so a 1-second interval balances responsiveness against
+      # broker load.
       POLL_INTERVAL_SECONDS = 1
 
       # Matches Windows absolute paths like C:\temp or D:/foo.
