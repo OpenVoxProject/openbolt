@@ -258,8 +258,8 @@ module Bolt
       end
 
       # Returns the Choria node identity for a target. Uses the transport
-      # 'host' config if set, falling back to target.host (which Bolt
-      # derives from the URI or target name).
+      # 'host' config if set, falling back to target.host, which Bolt takes
+      # from the target's URI. A target that has only a name has neither.
       def choria_identity(target)
         target.options['host'] || target.host
       end
