@@ -37,10 +37,13 @@ module Bolt
           'cleanup' => true,
           'command-timeout' => 60,
           'broker-timeout' => 30,
+          'file-transfer-timeout' => 300,
+          'message-data-size' => 512,
           'puppet-environment' => 'production',
           'rpc-timeout' => 30,
           'task-timeout' => 300,
-          'tmpdir' => '/tmp'
+          'tmpdir' => '/tmp',
+          'upload-batch-size' => 256
         }.freeze
 
         VALID_AGENTS = %w[bolt_tasks shell].freeze

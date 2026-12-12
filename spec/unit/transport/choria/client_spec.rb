@@ -151,23 +151,24 @@ describe Bolt::Transport::Choria do
     it 'discovers with all target identities' do
       transport.configure_client(target)
       expect(mock_rpc_client).to receive(:discover).with(nodes: %w[node1.example.com node2.example.com])
-      transport.create_rpc_client('rpcutil', [target, target2], 10)
+      transport.create_rpc_client('rpcutil', [target, target2])
     end
 
     it 'uses choria host config as identity when set' do
       inventory.set_config(target, %w[choria host], 'node1.fqdn.example.com')
       expect(mock_rpc_client).to receive(:discover).with(nodes: ['node1.fqdn.example.com'])
-      transport.create_rpc_client('shell', [target], 60)
+      transport.create_rpc_client('shell', [target])
     end
 
-    it 'leaves the publish timeout and threading to the client library and asks for no progress output' do
+    it 'leaves the publish timeout, TTL, and threading to the client library and asks for no progress output' do
       expect(MCollective::RPC::Client).to receive(:new) do |_agent, opts|
         expect(opts[:options]).not_to have_key(:publish_timeout)
+        expect(opts[:options]).not_to have_key(:ttl)
         expect(opts[:options]).not_to have_key(:threaded)
         expect(opts[:options][:progress_bar]).to be_falsey
         mock_rpc_client
       end
-      transport.create_rpc_client('shell', [target], 60)
+      transport.create_rpc_client('shell', [target])
     end
 
     it 'sets collective from the first target' do
@@ -177,7 +178,7 @@ describe Bolt::Transport::Choria do
         expect(opts[:options][:collective]).to eq('production')
         mock_rpc_client
       end
-      transport.create_rpc_client('rpcutil', [target, target2], 10)
+      transport.create_rpc_client('rpcutil', [target, target2])
     end
 
     it 'leaves collective as nil when not configured (falls back to main_collective)' do
@@ -185,7 +186,7 @@ describe Bolt::Transport::Choria do
         expect(opts[:options][:collective]).to be_nil
         mock_rpc_client
       end
-      transport.create_rpc_client('shell', [target], 60)
+      transport.create_rpc_client('shell', [target])
     end
 
     it 'passes broker-timeout to RPC client options' do
@@ -197,7 +198,7 @@ describe Bolt::Transport::Choria do
         mock_rpc_client
       end
 
-      transport.create_rpc_client('shell', [target], 10)
+      transport.create_rpc_client('shell', [target])
     end
 
     # The gem's client replaces a timeout of exactly 5 in its options with
@@ -214,6 +215,43 @@ describe Bolt::Transport::Choria do
       transport.rpc_request('rpcutil', [target], 'test') { |client| client.ping }
     end
 
+    context 'for a request that contains file content' do
+      before(:each) do
+        transport.configure_client(target)
+      end
+
+      it 'waits file-transfer-timeout, publishes unthreaded, and uses that timeout as the publish timeout and TTL' do
+        inventory.set_config(target, %w[choria file-transfer-timeout], 600)
+
+        expect(MCollective::RPC::Client).to receive(:new)
+          .with('openbolt_apply', options: hash_including(publish_timeout: 600, ttl: 600, threaded: false))
+          .and_return(mock_rpc_client)
+        expect(mock_rpc_client).to receive(:timeout=).with(600)
+
+        transport.rpc_request('openbolt_apply', [target], 'test', file_content: true) { [] }
+      end
+
+      it 'waits 300 seconds when file-transfer-timeout is unset' do
+        expect(MCollective::RPC::Client).to receive(:new)
+          .with('openbolt_apply', options: hash_including(publish_timeout: 300, ttl: 300))
+          .and_return(mock_rpc_client)
+        expect(mock_rpc_client).to receive(:timeout=).with(300)
+
+        transport.rpc_request('openbolt_apply', [target], 'test', file_content: true) { [] }
+      end
+
+      it "waits the agent's DDL timeout when file-transfer-timeout is shorter" do
+        inventory.set_config(target, %w[choria file-transfer-timeout], 60)
+
+        expect(MCollective::RPC::Client).to receive(:new)
+          .with('openbolt_apply', options: hash_including(publish_timeout: 120, ttl: 120))
+          .and_return(mock_rpc_client)
+        expect(mock_rpc_client).to receive(:timeout=).with(120)
+
+        transport.rpc_request('openbolt_apply', [target], 'test', file_content: true) { [] }
+      end
+    end
+
     describe 'default_collective' do
       it 'uses default_collective when target has no explicit collective' do
         production_config = write_choria_config(main_collective: 'production')
@@ -225,7 +263,7 @@ describe Bolt::Transport::Choria do
           expect(opts[:options][:collective]).to eq('production')
           mock_rpc_client
         end
-        transport.create_rpc_client('rpcutil', [target], 10)
+        transport.create_rpc_client('rpcutil', [target])
       end
     end
   end
