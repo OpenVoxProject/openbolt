@@ -342,6 +342,37 @@ describe Bolt::Transport::Choria do
       expect(without_hint.first.error_hash['msg']).to eq(message)
       expect(with_hint.first.error_hash['msg']).to eq("#{message} #{hint}")
     end
+
+    context 'with a target that has only a name' do
+      let(:hostless) do
+        Bolt::Target.from_hash(
+          { 'name' => 'hostless', 'config' => { 'transport' => 'choria', 'choria' => { 'config-file' => @choria_config_file.path } } },
+          inventory
+        )
+      end
+
+      it 'fails that target on its own and leaves it out of the agent discovery' do
+        stub_agents(target, %w[rpcutil shell])
+        result_opts = { action: 'command', name: 'whoami', position: [] }
+        expect(mock_rpc_client).not_to receive(:discover).with(nodes: array_including(nil))
+
+        capable, failures = transport.prepare_targets([hostless, target], 'shell', result_opts)
+
+        expect(capable).to eq([target])
+        expect(failures.map(&:target)).to eq([hostless])
+        expect(failures.first.error_hash).to include('kind' => 'bolt/validation-error', 'msg' => 'Target hostless does not have a host')
+      end
+
+      it 'sends no request when no target of the batch has a host' do
+        result_opts = { action: 'command', name: 'whoami', position: [] }
+        expect(mock_rpc_client).not_to receive(:discover)
+
+        capable, failures = transport.prepare_targets([hostless], 'shell', result_opts)
+
+        expect(capable).to be_empty
+        expect(failures.first.error_hash['msg']).to eq('Target hostless does not have a host')
+      end
+    end
   end
 
   describe '#index_results_by_sender' do

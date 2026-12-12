@@ -222,9 +222,11 @@ module Bolt
 
       # Fire node_start for every target, configure the client, discover
       # agents, partition targets by agent availability, and emit errors for
-      # incapable targets. A POSIX target with a run-as user other than root
-      # is refused as well, since the agents run everything as the Choria
-      # server's user.
+      # incapable targets. A target without a host is refused before the
+      # discovery, since the client raises for a nil identity and that fails
+      # the request for every target. A POSIX target with a run-as user other
+      # than root is refused as well, since the agents run everything as the
+      # Choria server's user.
       #
       # @param targets [Array<Bolt::Target>] Targets to prepare
       # @param agent_name [String] Required agent name (e.g. 'shell', 'bolt_tasks')
@@ -237,6 +239,12 @@ module Bolt
       #   - [Array<Bolt::Result>] Error results for the other targets
       def prepare_targets(targets, agent_name, result_opts, run_as: nil, hint: nil, &callback)
         targets.each { |target| callback&.call(type: :node_start, target: target) }
+        hostless, targets = targets.partition { |target| choria_identity(target).nil? }
+        host_errors = hostless.to_h do |target|
+          [target, error_output("Target #{target.safe_name} does not have a host", 'bolt/validation-error')]
+        end
+        return [[], emit_results(host_errors, **result_opts, &callback)] if targets.empty?
+
         configure_client(targets.first)
         discovery_failures = discover_agents(targets)
 
@@ -260,7 +268,7 @@ module Bolt
                                         'puppetlabs.tasks/escalate-error')
         end
         capable -= run_as_errors.keys
-        incapable_results = emit_results(agent_errors.merge(run_as_errors), **result_opts, &callback)
+        incapable_results = emit_results(host_errors.merge(agent_errors, run_as_errors), **result_opts, &callback)
 
         [capable, incapable_results]
       end
