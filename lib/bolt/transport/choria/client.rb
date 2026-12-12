@@ -114,10 +114,22 @@ module Bolt
       #
       # @param agent_name [String] MCollective agent name (e.g. 'shell', 'bolt_tasks')
       # @param targets [Array<Bolt::Target>] Targets to address
-      # @param timeout [Numeric] RPC call timeout in seconds
+      # @param file_content [Boolean] Whether the request contains file content. Such a request waits
+      #   file-transfer-timeout, and at least the agent's DDL timeout, instead of rpc-timeout. Default is false.
       # @return [MCollective::RPC::Client] Configured client with direct addressing enabled
-      def create_rpc_client(agent_name, targets, timeout)
-        client = MCollective::RPC::Client.new(agent_name, options: client_options(targets))
+      def create_rpc_client(agent_name, targets, file_content: false)
+        options = client_options(targets)
+        if file_content
+          # The timeout covers publishing to every node, which can take minutes
+          # on a slow link, and a node drops a request older than its TTL.
+          # Unthreaded publishing lets an error raised while publishing reach
+          # the caller.
+          timeout = [targets.first.options['file-transfer-timeout'], MCollective::DDL.new(agent_name).meta[:timeout]].max
+          options.merge!(publish_timeout: timeout, ttl: timeout, threaded: false)
+        else
+          timeout = targets.first.options['rpc-timeout']
+        end
+        client = MCollective::RPC::Client.new(agent_name, options: options)
         # Set after the build, which replaces a timeout of exactly 5, the
         # gem's default, with the DDL timeout plus the discovery timeout.
         client.timeout = timeout
@@ -153,6 +165,8 @@ module Bolt
       # @param targets [Bolt::Target, Array<Bolt::Target>] One or more targets to address
       # @param context [String] Human-readable label for logging (e.g. 'shell.start')
       # @param accept_aborted [Boolean] Whether a statuscode 1 reply counts as a response, default is false
+      # @param file_content [Boolean] Whether the request contains file content. Such a request waits
+      #   file-transfer-timeout instead of rpc-timeout. Default is false.
       # @yield [MCollective::RPC::Client] The configured RPC client to invoke an action on
       # @return [Hash] with keys:
       #   - :responded [Hash] Targets where the action completed (statuscode 0, or 1 with
@@ -162,10 +176,10 @@ module Bolt
       #   - :aborted [Hash] Targets in :responded whose reply had statuscode 1,
       #     mapped to the agent's status message, so a caller can report the
       #     agent's reason
-      def rpc_request(agent, targets, context, accept_aborted: false)
+      def rpc_request(agent, targets, context, accept_aborted: false, file_content: false)
         targets = Array(targets)
         rpc_results = @rpc_mutex.synchronize do
-          client = create_rpc_client(agent, targets, targets.first.options['rpc-timeout'])
+          client = create_rpc_client(agent, targets, file_content: file_content)
           yield(client)
         end
         by_sender = index_results_by_sender(rpc_results, targets, context)
