@@ -557,34 +557,48 @@ describe Bolt::Transport::Choria do
     include_context 'choria multi-target'
     include_context 'choria task file stubs'
 
-    it 'runs task with per-target arguments, batching discovery' do
+    it 'downloads the task to both targets in 1 request, starts it on each with its own arguments, and polls after both starts' do
       stub_agents([target, target2], %w[rpcutil bolt_tasks])
-
-      # batch_task_with runs each target sequentially, so each call
-      # returns the next target's result.
-      allow(mock_rpc_client).to receive(:download)
-        .and_return([make_download_result(target)], [make_download_result(target2)])
-      allow(mock_rpc_client).to receive(:run_no_wait)
-        .and_return([make_task_run_result(target)], [make_task_run_result(target2)])
-      allow(mock_rpc_client).to receive(:task_status)
-        .and_return([make_task_status_result(target)], [make_task_status_result(target2)])
-
-      target_mapping = {
-        target => { 'param' => 'value1' },
-        target2 => { 'param' => 'value2' }
-      }
-
+      requests = stub_bolt_tasks_job
+      target_mapping = { target => { 'param' => 'value1' }, target2 => { 'param' => 'value2' } }
       events = []
       callback = proc { |event| events << event }
 
       results = transport.batch_task_with([target, target2], task, target_mapping, {}, [], &callback)
-      expect(results.length).to eq(2)
-      results.each { |result| expect(result.value).to eq('result' => 'ok') }
 
+      expect(requests.map { |request| [request[:action], request[:identities]] })
+        .to eq([[:download, %w[node1.example.com node2.example.com]],
+                [:run_no_wait, ['node1.example.com']], [:run_no_wait, ['node2.example.com']],
+                [:task_status, ['node1.example.com']], [:task_status, ['node2.example.com']]])
+      expect(requests.filter_map { |request| JSON.parse(request[:input]) if request[:action] == :run_no_wait })
+        .to eq([{ 'param' => 'value1' }, { 'param' => 'value2' }])
+      expect(results.map(&:value)).to eq([{ 'result' => 'ok' }] * 2)
       started_targets = events.select { |event| event[:type] == :node_start }.map { |event| event[:target] }
       finished_targets = events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }
       expect(started_targets).to contain_exactly(target, target2)
       expect(finished_targets).to contain_exactly(target, target2)
+    end
+
+    it 'starts the task in 1 request to both targets when they were given equal arguments in separate objects' do
+      stub_agents([target, target2], %w[rpcutil bolt_tasks])
+      requests = stub_bolt_tasks_job
+      target_mapping = { target => { 'param' => 'same' }, target2 => { 'param' => 'same' } }
+
+      transport.batch_task_with([target, target2], task, target_mapping, {}, [])
+
+      expect(requests.filter_map { |request| request[:identities] if request[:action] == :run_no_wait })
+        .to eq([%w[node1.example.com node2.example.com]])
+    end
+
+    it 'starts the task separately on targets whose Sensitive arguments differ, each with its own unwrapped value' do
+      stub_agents([target, target2], %w[rpcutil bolt_tasks])
+      requests = stub_bolt_tasks_job
+      target_mapping = { target => { 'password' => make_sensitive('first') }, target2 => { 'password' => make_sensitive('second') } }
+
+      transport.batch_task_with([target, target2], task, target_mapping, {}, [])
+
+      expect(requests.filter_map { |request| [request[:identities], JSON.parse(request[:input])] if request[:action] == :run_no_wait })
+        .to eq([[['node1.example.com'], { 'password' => 'first' }], [['node2.example.com'], { 'password' => 'second' }]])
     end
 
     it 'reports a target that did not answer discovery once, without discovering it again' do

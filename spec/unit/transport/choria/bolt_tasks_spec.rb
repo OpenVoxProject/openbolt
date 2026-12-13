@@ -12,6 +12,18 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
   # The error the agent adds to the stdout of a task that exits 1 without an error of its own
   let(:agent_error) { { 'kind' => 'choria.tasks/task-error', 'msg' => 'The task errored with a code 1', 'details' => { 'exitcode' => 1 } } }
 
+  # A Linux target and a Windows target, which run the 2 implementations of cross_platform_task
+  shared_context 'a Linux and a Windows target for cross_platform_task' do
+    before(:each) do
+      stub_agents(target, %w[rpcutil bolt_tasks])
+      stub_agents(target2, %w[rpcutil bolt_tasks], os_family: 'windows')
+      %w[/path/to/crosstask.sh /path/to/crosstask.ps1].each do |path|
+        allow(Digest::SHA256).to receive(:file).with(path).and_return(instance_double(Digest::SHA256, hexdigest: 'abc123'))
+        allow(File).to receive(:size).with(path).and_return(8)
+      end
+    end
+  end
+
   describe '#unwrap_bolt_tasks_stdout' do
     before(:each) do
       transport.configure_client(target)
@@ -160,6 +172,31 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
                        filename: 'mytask.sh',
                        uri_path: '/puppet/v3/file_content/tasks/mymod/mytask.sh',
                        environment: 'staging')
+    end
+  end
+
+  describe '#run_task_via_bolt_tasks' do
+    include_context 'choria task file stubs'
+    include_context 'a Linux and a Windows target for cross_platform_task'
+
+    it 'downloads and starts the task once per implementation and asks for both task ids in the same rounds' do
+      rounds = 0
+      allow(transport).to receive(:sleep) { rounds += 1 }
+      polled = []
+      requests = stub_bolt_tasks_job do |request, identities|
+        polled << [rounds, request[:task_id], identities]
+        identities.map { |identity| make_task_status_result(identity, completed: rounds >= 2) }
+      end
+
+      results = transport.batch_task([target, target2], cross_platform_task, {})
+
+      expect(requests.filter_map { |request| [request[:action], request[:identities]] unless request[:action] == :task_status })
+        .to eq([[:download, ['node1.example.com']], [:run_no_wait, ['node1.example.com']],
+                [:download, ['node2.example.com']], [:run_no_wait, ['node2.example.com']]])
+      expect(polled).to eq([[1, 'task-1', ['node1.example.com']], [1, 'task-2', ['node2.example.com']],
+                            [2, 'task-1', ['node1.example.com']], [2, 'task-2', ['node2.example.com']]])
+      expect(results.to_h { |result| [result.target.host, result.value] })
+        .to eq('node1.example.com' => { 'result' => 'ok' }, 'node2.example.com' => { 'result' => 'ok' })
     end
   end
 
@@ -568,6 +605,66 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
       result = transport.batch_task([target], task, {}).first
       expect(result.ok?).to be true
       expect(result.value).to eq('result' => 'ok')
+    end
+
+    context 'with targets that have different task ids' do
+      # Each implementation gets a run_no_wait request and a task id of its own
+      include_context 'a Linux and a Windows target for cross_platform_task'
+
+      it 'asks in each round for every task id that has a running target, and no longer for one whose target is done' do
+        rounds = 0
+        allow(transport).to receive(:sleep) { rounds += 1 }
+        polled = []
+        stub_bolt_tasks_job do |request, identities|
+          polled << [rounds, request[:task_id], identities]
+          identities.map { |identity| make_task_status_result(identity, completed: identity == 'node1.example.com' || rounds >= 2) }
+        end
+
+        results = transport.batch_task([target, target2], cross_platform_task, {})
+
+        expect(polled).to eq([[1, 'task-1', ['node1.example.com']], [1, 'task-2', ['node2.example.com']],
+                              [2, 'task-2', ['node2.example.com']]])
+        expect(results.map(&:value)).to eq([{ 'result' => 'ok' }] * 2)
+      end
+
+      it 'counts a round in which 1 status request fails as a failed poll and asks for every task id again in the next round' do
+        rounds = 0
+        allow(transport).to receive(:sleep) { rounds += 1 }
+        polled = []
+        stub_bolt_tasks_job do |request, identities|
+          polled << [rounds, request[:task_id]]
+          raise StandardError, 'NATS connection lost' if rounds == 1 && request[:task_id] == 'task-2'
+
+          identities.map { |identity| make_task_status_result(identity) }
+        end
+
+        results = transport.batch_task([target, target2], cross_platform_task, {})
+
+        expect(polled).to eq([[1, 'task-1'], [1, 'task-2'], [2, 'task-1'], [2, 'task-2']])
+        expect(results.map(&:value)).to eq([{ 'result' => 'ok' }] * 2)
+      end
+
+      it 'times out the targets of every task id after 1 task-timeout' do
+        [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria task-timeout], 3) }
+        now = 0
+        allow(Process).to receive(:clock_gettime).and_call_original
+        allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { now }
+        allow(transport).to receive(:sleep) { |seconds| now += seconds }
+        polled = []
+        stub_bolt_tasks_job do |request, identities|
+          polled << [now, request[:task_id]]
+          identities.map { |identity| make_task_status_result(identity, completed: false) }
+        end
+
+        results = transport.batch_task([target, target2], cross_platform_task, {})
+
+        expect(polled).to eq([[1, 'task-1'], [1, 'task-2'], [2, 'task-1'], [2, 'task-2'], [3, 'task-1'], [3, 'task-2']])
+        expect(results.map(&:error_hash))
+          .to match([include('kind' => 'bolt/choria-task-timeout',
+                             'msg' => 'Task mymod::crosstask timed out after 3 seconds on choria://node1.example.com'),
+                     include('kind' => 'bolt/choria-task-timeout',
+                             'msg' => 'Task mymod::crosstask timed out after 3 seconds on choria://node2.example.com')])
+      end
     end
   end
 end
