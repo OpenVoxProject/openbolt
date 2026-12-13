@@ -3,7 +3,9 @@
 require 'spec_helper'
 require 'bolt_spec/choria'
 require 'bolt_spec/files'
+require 'bolt_spec/integration'
 require 'bolt_spec/pal'
+require 'bolt_spec/project'
 require 'bolt_spec/task'
 require 'bolt/executor'
 require 'bolt/inventory'
@@ -15,7 +17,7 @@ require 'tmpdir'
 require 'shared_examples/transport'
 
 # Runs against the containers acceptance:choria:up starts. choria_node1 and choria_node2 have the
-# shell, file_transfer and bolt_tasks agents, and choria_node3 has only the ones Choria installs.
+# shell, file_transfer, bolt_tasks, and openbolt_apply agents, and choria_node3 has only the ones Choria installs.
 # boltserver is the OpenVox server the bolt_tasks agent downloads the fixture modules' tasks from.
 describe Bolt::Transport::Choria do
   include BoltSpec::Choria
@@ -67,8 +69,9 @@ describe Bolt::Transport::Choria do
     node
   end
 
-  def missing_agent_error(agent)
-    { 'kind' => 'bolt/choria-agent-not-available', 'msg' => "The '#{agent}' agent is not available on choria://choria_node3." }
+  def missing_agent_error(agent, hint = nil)
+    { 'kind' => 'bolt/choria-agent-not-available',
+      'msg' => ["The '#{agent}' agent is not available on choria://choria_node3.", hint].compact.join(' ') }
   end
 
   include_examples 'transport api'
@@ -462,6 +465,124 @@ describe Bolt::Transport::Choria do
           'kind' => 'bolt/choria-rpc-error',
           'msg' => %r{\Abolt_tasks\.download on choria://choria_node1 returned RPC error: Could not download task file: .*404.*\(code 5\)\z}m
         )
+      end
+    end
+  end
+
+  context 'with the openbolt_apply agent' do
+    include BoltSpec::Integration
+    include BoltSpec::Project
+
+    let(:job_root) { '/opt/puppetlabs/mcollective/openbolt_apply-jobs' }
+
+    # Runs a plan of the choria_apply fixture module through the CLI, with the Choria config above
+    # and the changes in config
+    def run_apply_plan(plan, targets, params: {}, config: {})
+      project_config = { 'modulepath' => [fixtures_path('choria', 'apply')] }
+      project_inventory = { 'config' => { 'choria' => transport_config.merge(config) } }
+      with_project(config: project_config, inventory: project_inventory) do |project|
+        run_cli_json(['plan', 'run', "choria_apply::#{plan}", '--targets', targets.map(&:name).join(','),
+                      '--params', JSON.generate(params)], project: project)
+      end
+    end
+
+    # The names of the job directories on the node. Their root exists once the node had its first job
+    def job_directories(node)
+      runner.run_command(node, "ls -A #{job_root}")['stdout'].split
+    end
+
+    it 'collects the facts of every node, with a custom fact from a module that only the local project has' do
+      results = run_apply_plan('facts', [target, second_target])
+
+      expect(results).to all(include('status' => 'success'))
+      expect(results.to_h { |result| [result['target'], result.dig('value', 'networking', 'hostname')] })
+        .to eq(target.name => 'choria_node1', second_target.name => 'choria_node2')
+      expect(results.map { |result| result.dig('value', 'choria_apply_project') }).to all(eq('from the local project'))
+    end
+
+    it 'gets a resource from every node' do
+      results = run_apply_plan('resources', [target, second_target])
+
+      expect(results).to all(include('status' => 'success',
+                                     'value' => { 'resources' => [include('type' => 'File', 'title' => '/etc/hostname')] }))
+      expect(results.map { |result| result['target'] }).to contain_exactly(target.name, second_target.name)
+    end
+
+    it 'fails only the node without the agent' do
+      hint = 'Running an apply block, apply_prep, or get_resources over Choria needs the OpenVox agent ' \
+             'and the openbolt_apply Choria agent on the target.'
+      results = run_apply_plan('facts', [target, second_target, target_without_agents])
+
+      expect(results).to contain_exactly(
+        include('target' => target.name, 'status' => 'success'),
+        include('target' => second_target.name, 'status' => 'success'),
+        include('target' => target_without_agents.name,
+                'value' => include('_error' => include(missing_agent_error('openbolt_apply', hint))))
+      )
+    end
+
+    it 'fails a run past apply-timeout and removes its job directory also when cleanup is off' do
+      jobs_before = job_directories(target)
+      # The node takes 5 seconds or a little more to stop the run, and the cleanup waits rpc-timeout for that
+      results = run_apply_plan('sleep', [target], config: { 'apply-timeout' => 5, 'cleanup' => false, 'rpc-timeout' => 30 })
+
+      expect(results).to contain_exactly(
+        include('status' => 'failure', 'value' => include('_error' => include('kind' => 'bolt/choria-apply-timeout')))
+      )
+      expect(job_directories(target)).to eq(jobs_before)
+    end
+
+    context 'with a file to apply' do
+      let(:path) { "/tmp/choria-apply-#{SecureRandom.hex(4)}" }
+
+      after { runner.batch_command([target, second_target], "rm -f #{path}") }
+
+      def file_digests
+        runner.batch_command([target, second_target], "sha256sum #{path}").map { |result| result['stdout'].split.first }
+      end
+
+      it 'applies the file on every node, returns a report per node, and leaves no job directory' do
+        jobs_before = [target, second_target].map { |node| job_directories(node) }
+        results = run_apply_plan('file', [target, second_target], params: { 'path' => path, 'content' => "applied\n" })
+
+        expect(results).to all(include('status' => 'success',
+                                       'value' => include('report' => include('resource_statuses' => include("File[#{path}]")))))
+        expect(results.map { |result| result['target'] }).to contain_exactly(target.name, second_target.name)
+        expect(runner.batch_command([target, second_target], "cat #{path}").map { |result| result['stdout'] })
+          .to eq(["applied\n"] * 2)
+        expect([target, second_target].map { |node| job_directories(node) }).to eq(jobs_before)
+      end
+
+      it 'keeps the job directory of a completed run without its arguments and plugins when cleanup is off' do
+        jobs_before = job_directories(target)
+        results = run_apply_plan('file', [target], params: { 'path' => path, 'content' => "kept\n" }, config: { 'cleanup' => false })
+
+        expect(results).to contain_exactly(include('status' => 'success'))
+        kept_jobs = job_directories(target) - jobs_before
+        expect(kept_jobs.size).to eq(1)
+        job_directory = File.join(job_root, kept_jobs.first)
+        expect(runner.run_command(target, "ls -A #{job_directory}")['stdout'].split.sort)
+          .to eq(%w[helper.rb job.json result.json stderr stdout supervisor_stderr])
+        runner.run_command(target, "rm -rf #{job_directory}")
+      end
+
+      it 'applies a catalog larger than message-data-size' do
+        # The catalog contains the content, so it takes several requests of 1 KiB
+        content = "A line that takes the catalog past 1 KiB\n" * 100
+        results = run_apply_plan('file', [target, second_target], params: { 'path' => path, 'content' => content },
+                                                                  config: { 'message-data-size' => 1 })
+
+        expect(results).to all(include('status' => 'success'))
+        expect(file_digests).to eq([Digest::SHA256.hexdigest(content)] * 2)
+      end
+
+      it 'applies a catalog with characters outside ASCII and writes them intact' do
+        # The Choria server starts the agent without a locale
+        content = "Grüße aus Köln, 東京 ✓\n"
+        results = run_apply_plan('file', [target, second_target], params: { 'path' => path, 'content' => content })
+
+        expect(results).to all(include('status' => 'success'))
+        expect(file_digests).to eq([Digest::SHA256.hexdigest(content)] * 2)
       end
     end
   end
