@@ -3,8 +3,8 @@
 module Bolt
   module Transport
     class Choria
-      # Polling interval between rounds, used by poll_task_status
-      # and wait_for_shell_results. Each round makes one batched RPC call
+      # Polling interval between rounds, used by the polling loops of the
+      # task, shell, and apply routes. Each round makes one batched RPC call
       # regardless of target count, so a 1-second interval balances
       # responsiveness against broker load.
       POLL_INTERVAL_SECONDS = 1
@@ -18,7 +18,7 @@ module Bolt
         "#{count} #{count == 1 ? 'target' : 'targets'}"
       end
 
-      # Shared polling loop for bolt_tasks and shell polling. Handles sleep
+      # Shared polling loop for the task, shell, and apply routes. Handles sleep
       # timing, round counting, RPC failure retry, and deadline enforcement.
       #
       # The block receives the remaining targets each round and returns:

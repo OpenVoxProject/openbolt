@@ -4,8 +4,9 @@ module Bolt
   module Transport
     class Choria
       # Number of consecutive RPC poll failures before giving up and marking
-      # all remaining targets as failed. Used by both polling loops
-      # (poll_task_status and wait_for_shell_results).
+      # all remaining targets as failed. Used by the polling loops of the task,
+      # shell, and apply routes. The apply route also fails a single target
+      # after this many rounds in a row without a usable reply.
       RPC_FAILURE_RETRIES = 3
 
       # One-time setup of the local MCollective client connection to the
