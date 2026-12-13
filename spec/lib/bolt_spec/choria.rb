@@ -130,6 +130,56 @@ module BoltSpec
       make_rpc_result(sender: sender, data: { data: data, bytes: page.bytesize, size: size })
     end
 
+    # An apply helper task as the Applicator builds it, with one file at path.
+    def make_apply_helper_task(name, path)
+      file_name = "#{name.split('::').last}.rb"
+      Bolt::Task.new(name, { 'supports_noop' => true, 'input_method' => 'stdin',
+                             'implementations' => [{ 'name' => file_name }, { 'name' => file_name, 'remote' => true }] },
+                     [{ 'name' => file_name, 'path' => path }])
+    end
+
+    # --- openbolt_apply stub helpers ---
+
+    # Answers every openbolt_apply action as the nodes of a job whose helpers
+    # ran and ended, and returns the list that records each request with its
+    # action and the identities it went to. helpers gives each target's
+    # :stdout, :stderr, and :exitcode, and in :replies the reply of an action
+    # that replaces the usual one, where nil is no reply. A target that is not
+    # in helpers does not answer.
+    #
+    #   requests = stub_apply_job(target => { stdout: '{}' }, target2 => { replies: { run: nil } })
+    def stub_apply_job(helpers)
+      requests = []
+      allow(mock_rpc_client).to receive(:batch_size=)
+      allow(mock_rpc_client).to receive(:batch_sleep_time=)
+      %i[put run status output cleanup].each do |action|
+        allow(mock_rpc_client).to receive(action) do |**request|
+          identities = mock_rpc_client.options[:filter]['identity'].dup
+          requests << request.merge(action: action, identities: identities)
+          helpers.filter_map do |each_target, helper|
+            next unless identities.include?(transport.choria_identity(each_target))
+
+            replies = helper.fetch(:replies, {})
+            next replies[action] if replies.key?(action)
+
+            stdout = helper.fetch(:stdout, '')
+            stderr = helper.fetch(:stderr, '')
+            case action
+            when :status
+              make_apply_status_result(each_target, exitcode: helper.fetch(:exitcode, 0),
+                                                    stdout_size: stdout.bytesize, stderr_size: stderr.bytesize)
+            when :output
+              stream = request[:stream] == 'stdout' ? stdout : stderr
+              make_apply_output_result(each_target, stream.byteslice(request[:offset], request[:max_bytes]), size: stream.bytesize)
+            else
+              make_rpc_result(sender: each_target)
+            end
+          end
+        end
+      end
+      requests
+    end
+
     # --- Shell agent stub helpers ---
     # Accept a hash of { target => options }.
     #
