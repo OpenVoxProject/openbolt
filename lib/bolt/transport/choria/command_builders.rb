@@ -273,6 +273,11 @@ module Bolt
         end
 
         interpreter = select_interpreter(remote_task_path, interpreter_options)
+        # Without an entry in the interpreters option, a Ruby or Puppet task
+        # file starts on Windows like it does over WinRM.
+        if interpreter.nil? && windows_target?(target)
+          interpreter = { '.rb' => %w[ruby.exe -S], '.pp' => %w[puppet.bat apply] }[File.extname(remote_task_path).downcase]
+        end
         cmd = executable_command(target, remote_task_path, interpreter)
 
         needs_env = Bolt::Task::ENVIRONMENT_METHODS.include?(input_method)

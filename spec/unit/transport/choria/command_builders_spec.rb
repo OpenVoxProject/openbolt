@@ -184,6 +184,11 @@ describe 'Bolt::Transport::Choria command builders' do
       expect(cmd).to eq("printf '%s' \\{\\} | /tmp/mytask.sh")
     end
 
+    it 'runs a Ruby task file directly when no interpreter is configured' do
+      cmd = transport.build_task_command(target, '/tmp/mytask.rb', { 'key' => 'value' }, 'environment', nil)
+      expect(cmd).to eq('/usr/bin/env PT_key=value /tmp/mytask.rb')
+    end
+
     it 'runs the task without arguments for the powershell input_method' do
       cmd = transport.build_task_command(target, '/tmp/mytask.ps1', { 'key' => 'value' }, 'powershell', nil)
       expect(cmd).to eq('/tmp/mytask.ps1')
@@ -340,6 +345,16 @@ describe 'Bolt::Transport::Choria command builders' do
         cmd = transport.build_task_command(target, 'C:\temp\mytask.ps1',
                                            { 'key' => 'value' }, 'both', nil)
         expect(cmd).to eq("@'\n{\"key\":\"value\"}\n'@ | & { $env:PT_key = 'value'; $input | & 'C:\\temp\\mytask.ps1' }")
+      end
+
+      it 'starts a Ruby task file with ruby.exe -S when no interpreter is configured, like WinRM does' do
+        cmd = transport.build_task_command(target, 'C:\temp\mytask.rb', { 'key' => 'value' }, 'environment', nil)
+        expect(cmd).to eq("$env:PT_key = 'value'; & 'ruby.exe' '-S' 'C:\\temp\\mytask.rb'")
+      end
+
+      it 'starts a Puppet task file with puppet.bat apply when no interpreter is configured, like WinRM does' do
+        cmd = transport.build_task_command(target, 'C:\temp\mytask.pp', { 'key' => 'value' }, 'environment', nil)
+        expect(cmd).to eq("$env:PT_key = 'value'; & 'puppet.bat' 'apply' 'C:\\temp\\mytask.pp'")
       end
 
       it 'passes the arguments as named parameters for the powershell input_method' do

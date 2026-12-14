@@ -1371,18 +1371,20 @@ describe Bolt::Transport::Choria do
       stub_agents(target, %w[rpcutil shell])
     end
 
-    it 'skips cleanup when cleanup option is false' do
+    it 'skips cleanup and warns with the tmpdir when cleanup option is false' do
       inventory.set_config(target, %w[choria cleanup], false)
       stub_shell_start
       stub_shell_list
       stub_shell_status(stdout: 'ok')
       allow(File).to receive(:binread).and_return('#!/bin/bash\necho hi')
+      allow(SecureRandom).to receive(:uuid).and_return('test-uuid')
 
       run_commands = []
       allow(mock_rpc_client).to receive(:run) do |args|
         run_commands << args[:command]
         [make_rpc_result(sender: target, data: { exitcode: 0 })]
       end
+      expect(Bolt::Logger).to receive(:warn).with('skip_cleanup', 'Skipping cleanup of tmpdir /tmp/bolt-choria-test-uuid')
 
       transport.batch_script([target], task_executable, [], {})
       expect(run_commands).not_to include(match(/rm -rf/))

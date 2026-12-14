@@ -268,16 +268,19 @@ describe Bolt::Transport::Choria::Apply::Collector do
         end
       end
 
-      it "fails a target whose output request the agent refuses with the agent's message" do
-        stub_status([make_apply_status_result(target, stdout_size: 2), make_apply_status_result(target2, stdout_size: 2)])
+      it "fails a target whose output request the agent refuses with the exit code of its run and the agent's message" do
+        stub_status([make_apply_status_result(target, exitcode: 2, stdout_size: 2), make_apply_status_result(target2, stdout_size: 2)])
         refused = make_rpc_result(sender: target, statuscode: 1, statusmsg: 'The job 0123456789abcdef does not exist')
         stub_output({ target => { 'stdout' => 'ab', 'stderr' => '' }, target2 => { 'stdout' => 'ok', 'stderr' => '' } },
                     [target, 'stdout'] => refused)
 
         result = collector.collect([target, target2], job, 30)
 
-        expect(result[:failures][target]).to include(error: 'The job 0123456789abcdef does not exist',
-                                                     error_kind: 'bolt/choria-apply-failed')
+        expect(result[:failures][target]).to include(
+          error: 'The run on choria://node1.example.com ended with exit code 2, but its output could not be fetched: ' \
+                 'The job 0123456789abcdef does not exist',
+          error_kind: 'bolt/choria-apply-failed'
+        )
         expect(result[:outputs].keys).to eq([target2])
       end
 

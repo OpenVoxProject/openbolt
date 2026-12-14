@@ -151,6 +151,9 @@ Puppet::Functions.create_function(:apply_prep) do
       end
 
       inventory.add_facts(result.target, result.value)
+      # A target whose facts were gathered has the agent, also when no
+      # install hook ran because its transport lists the puppet-agent feature.
+      inventory.set_feature(result.target, 'puppet-agent') unless result.target.remote?
     end
 
     results

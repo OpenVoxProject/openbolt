@@ -112,7 +112,10 @@ module Bolt
           # @param timed_out [Array<Bolt::Target>] The targets among them whose run timed out
           # @param job [String] The job
           def cleanup(known, timed_out, job)
-            targets = known.select { |target| target.options['cleanup'] || timed_out.include?(target) }
+            targets, kept = known.partition { |target| target.options['cleanup'] || timed_out.include?(target) }
+            kept.map { |target| job_directory(target, job) }.uniq.each do |directory|
+              Bolt::Logger.warn('skip_cleanup', "Skipping cleanup of tmpdir #{directory}")
+            end
             return if targets.empty?
 
             @transport.logger.debug { "Removing the directory of job #{job} on #{@transport.target_count(targets)}" }

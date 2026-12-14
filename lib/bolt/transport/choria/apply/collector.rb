@@ -147,6 +147,12 @@ module Bolt
               end
             end
 
+            # The status reply showed that these runs ended, which the error of an output request does not say.
+            failures = failures.to_h do |target, failure|
+              [target, @transport.error_output("The run on #{target.safe_name} ended with exit code #{ended[target][:exitcode]}, " \
+                                               "but its output could not be fetched: #{failure[:error]}", failure[:error_kind])]
+            end
+
             # A page can end in the middle of a character, so a stream is tagged
             # as UTF-8 only once it is whole.
             outputs = (ended.keys - failures.keys).to_h do |target|
