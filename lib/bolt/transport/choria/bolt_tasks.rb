@@ -187,6 +187,14 @@ module Bolt
               )
               next
             end
+            # The Choria server answers by itself, without the agent's data,
+            # when it refuses the call or cannot run the agent. The agent's
+            # own replies always contain the completed field.
+            if data[:completed].nil? && response[:aborted].key?(target)
+              done[target] = error_output("The task status could not be fetched from #{target.safe_name}: #{response[:aborted][target]}",
+                                          'bolt/choria-rpc-error')
+              next
+            end
             next unless data[:completed]
 
             done[target] = extract_task_output(data, target)

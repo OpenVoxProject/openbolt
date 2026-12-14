@@ -583,6 +583,42 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
       expect(result.error_hash['msg']).to match(/Authorization denied/)
     end
 
+    it "fails a target whose status request the Choria server refuses by itself with the reply's message in that round, " \
+       'while the other target completes' do
+      stub_agents([target, target2], %w[rpcutil bolt_tasks])
+      now = 0
+      allow(Process).to receive(:clock_gettime).and_call_original
+      allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { now }
+      allow(transport).to receive(:sleep) { |seconds| now += seconds }
+      refused = make_rpc_result(sender: target, statuscode: 1, statusmsg: 'You are not authorized to call this agent or action', data: {})
+      polled = []
+      stub_bolt_tasks_job do |_request, identities|
+        polled << identities
+        identities.map { |identity| identity == 'node1.example.com' ? refused : make_task_status_result(identity, completed: now >= 2) }
+      end
+
+      results = transport.batch_task([target, target2], task, {}).to_h { |result| [result.target, result] }
+
+      expect(results[target].error_hash).to include(
+        'kind' => 'bolt/choria-rpc-error',
+        'msg' => 'The task status could not be fetched from choria://node1.example.com: You are not authorized to call this agent or action'
+      )
+      expect(results[target2].value).to eq('result' => 'ok')
+      expect(polled).to eq([%w[node1.example.com node2.example.com], %w[node2.example.com]])
+    end
+
+    it 'keeps polling a target whose agent answers statuscode 1 before the task wrapper has started, and returns its output' do
+      # The agent answers 1 until the wrapper has started, with the data of a task that has not completed.
+      not_started = make_rpc_result(sender: target, statuscode: 1, statusmsg: 'Task failed without any error details',
+                                    data: { completed: false, exitcode: nil, stdout: '', stderr: '' })
+      replies = [[not_started], [make_task_status_result(target)]]
+      allow(mock_rpc_client).to receive(:task_status) { replies.size > 1 ? replies.shift : replies.first }
+
+      result = transport.batch_task([target], task, {}).first
+
+      expect(result.value).to eq('result' => 'ok')
+    end
+
     it 'fails all targets after 3 consecutive poll RPC failures' do
       allow(mock_rpc_client).to receive(:task_status)
         .and_raise(StandardError, 'NATS connection lost')
