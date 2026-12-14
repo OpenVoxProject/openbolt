@@ -19,6 +19,12 @@ describe Bolt::Transport::Choria do
   let(:no_implementation_for_target2) do
     { 'kind' => 'bolt/no-implementation', 'msg' => 'No suitable implementation of mymod::mytask for choria://node2.example.com' }
   end
+  let(:hostless) do
+    Bolt::Target.from_hash(
+      { 'name' => 'hostless', 'config' => { 'transport' => 'choria', 'choria' => { 'config-file' => @choria_config_file.path } } },
+      inventory
+    )
+  end
 
   describe '#configure_client mcollective-certname' do
     before(:each) do
@@ -150,6 +156,12 @@ describe Bolt::Transport::Choria do
       expect(mock_rpc_client).not_to receive(:disconnect)
       transport.batch_connected?([target])
     end
+
+    it 'raises for a target without a host and sends no ping' do
+      expect(mock_rpc_client).not_to receive(:ping)
+
+      expect { transport.batch_connected?([hostless]) }.to raise_error(Bolt::ValidationError, 'Target hostless does not have a host')
+    end
   end
 
   describe '#connected?' do
@@ -192,6 +204,11 @@ describe Bolt::Transport::Choria do
       expect(batches.length).to eq(2)
       collectives = batches.map { |batch| batch.first.options['collective'] }
       expect(collectives).to contain_exactly(nil, 'production')
+    end
+
+    it 'gives a target without a host a batch of its own' do
+      batches = transport.batches([target, hostless, target2])
+      expect(batches).to contain_exactly([target, target2], [hostless])
     end
   end
 

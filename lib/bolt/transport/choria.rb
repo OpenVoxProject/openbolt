@@ -126,7 +126,11 @@ module Bolt
         # Populates @default_collective from the Choria config so targets
         # without an explicit collective are grouped correctly.
         configure_client(targets.first)
-        targets.group_by { |target| collective_for(target) }.values
+        # A target without a host gets a batch of its own. batch_connected?
+        # raises for it, and the executor gives an error that a batch raises
+        # to every target of that batch.
+        hostless, hosted = targets.partition { |target| choria_identity(target).nil? }
+        hosted.group_by { |target| collective_for(target) }.values + hostless.zip
       end
 
       # Override batch_task to handle multiple targets in one thread using the RPC.
@@ -202,7 +206,11 @@ module Bolt
       #
       # @param targets [Array<Bolt::Target>] Targets to check connectivity for
       # @return [Boolean] True if all targets responded to ping
+      # @raise [Bolt::ValidationError] If a target has no host
       def batch_connected?(targets)
+        hostless = targets.find { |target| choria_identity(target).nil? }
+        raise Bolt::ValidationError, "Target #{hostless.safe_name} does not have a host" if hostless
+
         logger.debug { "Checking connectivity for #{target_count(targets)}" }
         first_target = targets.first
         configure_client(first_target)
