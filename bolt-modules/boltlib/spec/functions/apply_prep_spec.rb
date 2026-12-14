@@ -205,7 +205,7 @@ describe 'apply_prep' do
       allow(applicator).to receive_messages(build_plugin_tarball: :tarball, custom_facts_task: custom_facts_task)
     end
 
-    it 'sets feature and gathers facts' do
+    it 'gathers facts and sets no puppet-agent feature' do
       facts = Bolt::ResultSet.new(targets.map { |t| Bolt::Result.new(t, value: fact) })
       expect(executor).to receive(:run_task)
         .with(targets, custom_facts_task, hash_including('plugins'), {})
@@ -213,7 +213,7 @@ describe 'apply_prep' do
 
       is_expected.to run.with_params(hostnames.join(','))
       targets.each do |target|
-        expect(inventory.features(target)).to include('puppet-agent') unless target.transport == 'remote'
+        expect(inventory.features(target)).not_to include('puppet-agent')
         expect(inventory.facts(target)).to eq(fact)
       end
     end
@@ -229,7 +229,7 @@ describe 'apply_prep' do
       allow(applicator).to receive_messages(build_plugin_tarball: :tarball, custom_facts_task: custom_facts_task)
     end
 
-    it 'gathers facts without installing the agent' do
+    it 'gathers facts without installing the agent and sets the puppet-agent feature' do
       facts = Bolt::ResultSet.new(targets.map { |target| Bolt::Result.new(target, value: fact) })
       expect(executor).to receive(:run_task)
         .with(targets, custom_facts_task, hash_including('plugins'), {})
@@ -237,8 +237,21 @@ describe 'apply_prep' do
 
       is_expected.to run.with_params(hostnames.join(','))
       targets.each do |target|
+        expect(inventory.features(target)).to include('puppet-agent')
         expect(inventory.facts(target)).to eq(fact)
       end
+    end
+
+    it 'sets the puppet-agent feature only on the target whose facts were gathered when _catch_errors is set' do
+      facts = Bolt::ResultSet.new([Bolt::Result.new(targets.first, error: { 'msg' => 'could not gather facts' }),
+                                   Bolt::Result.new(targets.last, value: fact)])
+      expect(executor).to receive(:run_task)
+        .with(targets, custom_facts_task, hash_including('plugins'), { '_catch_errors' => true })
+        .and_return(facts)
+
+      is_expected.to run.with_params(hostnames.join(','), '_catch_errors' => true)
+      expect(inventory.features(targets.first)).not_to include('puppet-agent')
+      expect(inventory.features(targets.last)).to include('puppet-agent')
     end
   end
 

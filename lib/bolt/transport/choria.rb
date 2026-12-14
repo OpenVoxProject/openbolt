@@ -55,7 +55,7 @@ module Bolt
 
       # Task selection does not use this list, since select_implementation
       # below overrides the Base method that reads it. apply_prep reads it and
-      # installs no agent on a target whose transport provides puppet-agent.
+      # installs no agent on a target whose transport lists puppet-agent.
       # A node that can run an apply over Choria has the OpenVox agent
       # already, since the openbolt_apply agent runs on its Ruby.
       def provided_features
