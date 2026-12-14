@@ -152,7 +152,10 @@ module Bolt
       # @param targets [Array<Bolt::Target>] Targets to clean up on
       # @param tmpdir [String] Absolute path to the temporary directory to remove
       def cleanup_tmpdir(targets, tmpdir)
-        return unless targets.first.options['cleanup']
+        unless targets.first.options['cleanup']
+          Bolt::Logger.warn('skip_cleanup', "Skipping cleanup of tmpdir #{tmpdir}")
+          return
+        end
 
         # A Windows target's tmpdir is joined with backslashes, which
         # File.basename does not split on when the controller runs on Linux.

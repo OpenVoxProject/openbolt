@@ -239,11 +239,12 @@ describe Bolt::Transport::Choria::Apply::Run do
                                                  'kind' => 'bolt/choria-apply-timeout')
     end
 
-    it 'sends no request and warns about nothing when the option is off for every target and no run timed out, and keeps ' \
-       'the results' do
+    it 'sends no request when the option is off for every target and no run timed out, warns once that it skips the ' \
+       'cleanup of the job directory that both share, and keeps the results' do
       inventory.set_config(target, %w[choria cleanup], false)
       inventory.set_config(target2, %w[choria cleanup], false)
       requests = stub_apply_job(target => { stdout: report }, target2 => { stdout: report })
+      expect(Bolt::Logger).to receive(:warn).with('skip_cleanup', "Skipping cleanup of tmpdir #{posix_directory}")
 
       results = transport.batch_task([target, target2], task, arguments)
 
