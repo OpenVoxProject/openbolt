@@ -425,6 +425,17 @@ module Bolt
             FileUtils.rm(config.project.plan_cache_file) if File.exist?(config.project.plan_cache_file)
           end
 
+          # A plan resolves its own targets. Resolving them here would add names that a plan
+          # without a targets parameter never uses to the inventory's all group, which the plan sees.
+          # The check resolves the inventory, so it must stay behind the removal of the plugin cache
+          # above. In front of it, a run with --clear-cache and --query or --rerun would resolve the
+          # inventory from the cache that the flag is meant to remove.
+          if options[:tty] && options[:targets] && options[:subcommand] != 'plan' &&
+             inventory.get_targets(options[:targets], ext_glob: true).any? { |target| target.transport == 'choria' }
+            Bolt::Logger.warn('choria_tty', 'The --tty flag has no effect on targets that use the Choria transport, ' \
+                                            'which runs commands without a terminal.')
+          end
+
           case command
           when 'apply', 'lookup'
             if %w[human rainbow].include?(config.format)
