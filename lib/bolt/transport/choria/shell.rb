@@ -671,6 +671,7 @@ module Bolt
             )
           else
             exitcode = exitcode_from(status_data['exitcode'], target, 'shell.statuses')
+            stderr = "#{stderr}#{Bolt::Shell::Bash::NOEXEC_HINT}" if exitcode == 126 && !windows_target?(target)
             results[target] = output(stdout: stdout, stderr: stderr, exitcode: exitcode)
           end
         end

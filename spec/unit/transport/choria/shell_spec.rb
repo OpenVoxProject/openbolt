@@ -130,6 +130,31 @@ describe Bolt::Transport::Choria do
       expect(result.value['exit_code']).to eq(42)
     end
 
+    it 'ends stderr and merged_output of a POSIX target whose command exits with 126 with the noexec hint of the Bash shell' do
+      stub_agents(target, %w[rpcutil shell])
+      stub_shell_start
+      stub_shell_list
+      stub_shell_status(stdout: 'out', stderr: 'Permission denied', exitcode: 126)
+
+      result = transport.batch_command([target], '/tmp/script.sh').first
+
+      expect(result.value).to include('stderr' => "Permission denied#{Bolt::Shell::Bash::NOEXEC_HINT}",
+                                      'merged_output' => "outPermission denied#{Bolt::Shell::Bash::NOEXEC_HINT}")
+    end
+
+    it 'adds no noexec hint for a Windows target whose command exits with 126 in a batch with a POSIX target' do
+      stub_agents(target, %w[rpcutil shell])
+      stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+      stub_shell_start({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+      stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+      stub_shell_status({ target => { handle: 'h1', stderr: 'Access denied', exitcode: 126 },
+                          target2 => { handle: 'h2', stderr: 'Access denied', exitcode: 126 } })
+
+      results = transport.batch_command([target, target2], 'C:\script.exe')
+
+      expect(results.find { |result| result.target == target2 }.value['stderr']).to eq('Access denied')
+    end
+
     it 'returns error when shell agent is not available' do
       stub_agents(target, %w[rpcutil bolt_tasks])
 

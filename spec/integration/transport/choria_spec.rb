@@ -91,6 +91,12 @@ describe Bolt::Transport::Choria do
     end
   end
 
+  it 'ends the stderr of a command that exits with 126 with the noexec hint' do
+    result = runner.run_command(target, "sh -c 'echo denied 1>&2; exit 126'")
+    expect(result['exit_code']).to eq(126)
+    expect(result['stderr']).to eq("denied\n#{Bolt::Shell::Bash::NOEXEC_HINT}")
+  end
+
   it 'runs a script that takes several upload commands, with its content intact' do
     # The padding takes the script past the 6,000 bytes that fit in 1 upload command
     padding = "# a line that pads the script\n" * 700
