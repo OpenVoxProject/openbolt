@@ -197,6 +197,30 @@ describe Bolt::Transport::Choria do
         transport.batch_command([target], 'hostname', {})
         expect(captured_cmd).to start_with('powershell.exe -NoProfile -NonInteractive -EncodedCommand ')
       end
+
+      it 'starts the command on each platform of a batch in the form of that platform and returns both results' do
+        stub_agents(target, %w[rpcutil shell])
+        stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+        starts = record_shell_starts('node1.example.com' => 'h1', 'node2.example.com' => 'h2')
+        stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+        stub_shell_status({ target => { handle: 'h1', stdout: 'posix' }, target2 => { handle: 'h2', stdout: 'windows' } })
+
+        results = transport.batch_command([target2, target], 'hostname', {})
+
+        expect(starts).to contain_exactly(['hostname', ['node1.example.com']],
+                                          [transport.powershell_cmd('hostname'), ['node2.example.com']])
+        expect(results.to_h { |result| [result.target, result.value['stdout']] }).to eq(target => 'posix', target2 => 'windows')
+      end
+
+      it 'starts the command on no platform when the command of a later platform cannot be built' do
+        stub_agents(target, %w[rpcutil shell])
+        stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+        expect(mock_rpc_client).not_to receive(:start)
+
+        # The Windows target comes first, and only the POSIX command refuses the NUL character
+        expect { transport.batch_command([target2, target], 'hostname', { env_vars: { 'VALUE' => "a\0b" } }) }
+          .to raise_error(ArgumentError, 'NUL character')
+      end
     end
 
     describe 'env_vars' do
@@ -843,6 +867,46 @@ describe Bolt::Transport::Choria do
           .to eq("& 'C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.sh' '5' 'true'")
       end
     end
+
+    it 'stages the script into a path of its own platform on each platform of a batch' do
+      stub_agents(target, %w[rpcutil shell])
+      stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+      runs = record_shell_runs
+      stub_shell_start({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+      stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+      stub_shell_status({ target => { handle: 'h1', stdout: 'hello' }, target2 => { handle: 'h2', stdout: 'hello' } })
+
+      results = transport.batch_script([target2, target], script_path, [], {}, [])
+
+      uploads = runs.group_by(&:last).transform_values { |commands| uploaded_files(commands.map(&:first)).keys }
+      expect(uploads).to eq(%w[node1.example.com] => %w[/tmp/bolt-choria-test-uuid/test_script.sh /tmp/bolt-choria-test-uuid/bolt_run.sh],
+                            %w[node2.example.com] => ['C:\Windows\Temp\bolt-choria-test-uuid\test_script.sh',
+                                                      'C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'])
+      expect(results.map(&:value)).to all(include('stdout' => 'hello'))
+    end
+
+    it 'uploads the run file of every platform of a batch before it starts the script on any' do
+      stub_agents(target, %w[rpcutil shell])
+      stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+      handles = { 'node1.example.com' => 'h1', 'node2.example.com' => 'h2' }
+      calls = []
+      allow(mock_rpc_client).to receive(:run) do |args|
+        calls << [:run, args[:command]]
+        mock_rpc_client.options[:filter]['identity'].map { |identity| make_shell_run_result(identity) }
+      end
+      allow(mock_rpc_client).to receive(:start) do
+        calls << [:start]
+        mock_rpc_client.options[:filter]['identity'].map { |identity| make_shell_start_result(identity, handle: handles[identity]) }
+      end
+      stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+      stub_shell_status({ target => { handle: 'h1', stdout: 'hello' }, target2 => { handle: 'h2', stdout: 'hello' } })
+
+      transport.batch_script([target2, target], script_path, [], {}, [])
+
+      before_first_start = calls.take_while { |call| call.first == :run }.map(&:last)
+      expect(uploaded_files(before_first_start).keys)
+        .to include('/tmp/bolt-choria-test-uuid/bolt_run.sh', 'C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1')
+    end
   end
 
   describe '#run_script' do
@@ -1029,12 +1093,7 @@ describe Bolt::Transport::Choria do
       stub_agents([target, target2], %w[rpcutil shell])
       inventory.set_config(target2, %w[choria task-agent], 'shell')
       handles = { 'node1.example.com' => 'h1', 'node2.example.com' => 'h2' }
-      runs = []
-      allow(mock_rpc_client).to receive(:run) do |args|
-        identities = mock_rpc_client.options[:filter]['identity'].dup
-        runs << [args[:command], identities]
-        identities.map { |identity| make_shell_run_result(identity) }
-      end
+      runs = record_shell_runs
       starts = []
       allow(mock_rpc_client).to receive(:start) do
         starts << mock_rpc_client.options[:filter]['identity'].dup
@@ -1096,6 +1155,27 @@ describe Bolt::Transport::Choria do
       expect(runs.last(2)).to contain_exactly(["Remove-Item -Recurse -Force -Path 'C:\\Windows\\Temp\\bolt-choria-test-uuid'",
                                                ['node2.example.com']],
                                               ['rm -rf /tmp/bolt-choria-test-uuid', ['node1.example.com']])
+    end
+
+    it 'stages a run file of its own platform on each platform of an implementation that both select' do
+      stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+      inventory.set_config(target2, %w[choria task-agent], 'shell')
+      ruby_task = Bolt::Task.new('mymod::rubytask', { 'input_method' => 'both' }, [{ 'name' => 'rubytask.rb', 'path' => '/path/to/rubytask.rb' }])
+      allow(File).to receive(:binread).with('/path/to/rubytask.rb').and_return('puts "{}"')
+      runs = record_shell_runs
+      record_shell_starts('node1.example.com' => 'h1', 'node2.example.com' => 'h2')
+      stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+      stub_shell_status({ target => { handle: 'h1', stdout: '{}' }, target2 => { handle: 'h2', stdout: '{}' } })
+
+      results = transport.batch_task([target2, target], ruby_task, {})
+
+      files = runs.group_by(&:last).transform_values { |commands| uploaded_files(commands.map(&:first)) }
+      expect(files).to match(
+        %w[node1.example.com] => include('/tmp/bolt-choria-test-uuid/bolt_run.sh' => include('/tmp/bolt-choria-test-uuid/rubytask.rb')),
+        %w[node2.example.com] => include('C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1' =>
+                                         include("& 'ruby.exe' '-S' 'C:\\Windows\\Temp\\bolt-choria-test-uuid\\rubytask.rb'"))
+      )
+      expect(results.map(&:value)).to eq([{}, {}])
     end
 
     it 'sends no poll and does not sleep when no target gets past the mkdir' do
