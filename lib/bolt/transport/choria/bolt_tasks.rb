@@ -3,6 +3,9 @@
 module Bolt
   module Transport
     class Choria
+      # Ends each error and warning about what the bolt_tasks route cannot do.
+      SHELL_AGENT_HINT = 'Set task-agent to shell, or pass --choria-task-agent shell, to run the task through the shell agent.'
+
       # Run a task via the bolt_tasks agent. Groups targets by implementation
       # to support mixed-platform batches. Starts all groups before polling any
       # of them so tasks execute concurrently on nodes across implementations.
@@ -17,6 +20,12 @@ module Bolt
         logger.debug { "Running task #{task.name} via bolt_tasks agent on #{target_count(targets)}" }
         groups, results = group_by_implementation(targets, task, result_opts, &callback)
 
+        if tmpdir_set?(targets.first) || !targets.first.options['cleanup']
+          Bolt::Logger.warn_once('choria_bolt_tasks_options',
+                                 'The tmpdir and cleanup options have no effect on a task that runs through the bolt_tasks ' \
+                                 "agent. #{SHELL_AGENT_HINT}")
+        end
+
         # The file list of every implementation is built before the first
         # request, since building it checks the file names and reads the
         # files. If a later implementation raised after an earlier one
@@ -28,13 +37,22 @@ module Bolt
           [implementation, impl_files.map { |file| task_file_spec(file, task.module_name, environment) }.to_json]
         end
 
+        # A target whose task the bolt_tasks agent cannot run as asked gets
+        # its error before the first request too, and gets no request.
+        refusals = bolt_tasks_refusals(groups, task, targets.first.options['interpreters'])
+        refused = refusals.transform_values { |refusal| error_output("#{refusal} #{SHELL_AGENT_HINT}", 'bolt/choria-unsupported-task') }
+        results += emit_results(refused, **result_opts, &callback)
+
         # Start all implementation groups. Each implementation gets one
         # download and one run_no_wait for each group of targets with equal
         # arguments. Tasks begin executing on nodes as soon as run_no_wait
         # returns.
         task_ids = {}
         groups.each do |implementation, impl_targets|
-          started_ids, start_results = download_and_start_task(impl_targets, task, implementation, file_specs[implementation],
+          runnable = impl_targets - refused.keys
+          next if runnable.empty?
+
+          started_ids, start_results = download_and_start_task(runnable, task, implementation, file_specs[implementation],
                                                                arguments_by_target, result_opts, &callback)
           results += start_results
           task_ids.merge!(started_ids)
@@ -45,6 +63,29 @@ module Bolt
         # task, not the sum.
         timeout = targets.first.options['task-timeout']
         results + emit_results(poll_task_status(task_ids, task, timeout), **result_opts, &callback)
+      end
+
+      # The reason why the bolt_tasks agent cannot run the task as asked, for
+      # each target where it cannot.
+      #
+      # @param groups [Hash{Hash => Array<Bolt::Target>}] Each implementation and the targets that selected it
+      # @param task [Bolt::Task] Task being executed
+      # @param interpreters [Hash, nil] The interpreters option of the batch
+      # @return [Hash{Bolt::Target => String}] The reason for each target that the agent cannot run the task on
+      def bolt_tasks_refusals(groups, task, interpreters)
+        groups.each_with_object({}) do |(implementation, impl_targets), refusals|
+          next unless select_interpreter(implementation['path'], interpreters)
+
+          # A task that gets its arguments as named PowerShell parameters
+          # starts without the entry on the shell agent's route and over WinRM
+          # too, so the entry is no reason to refuse it there.
+          refused_targets = impl_targets.reject do |target|
+            powershell_parameters?(target, implementation['path'], implementation['input_method'])
+          end
+          refusal = "The interpreters option has an entry for #{File.extname(implementation['path'])} files, " \
+                    "which the bolt_tasks agent cannot apply to task #{task.name}."
+          refused_targets.each { |target| refusals[target] = refusal }
+        end
       end
 
       # Download task files from the server for one implementation group via

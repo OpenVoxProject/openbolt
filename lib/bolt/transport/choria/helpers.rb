@@ -209,6 +209,13 @@ module Bolt
         end
       end
 
+      # Whether the target's tmpdir counts as set. The merged options
+      # cannot show what the user set, so a value that differs from the
+      # default counts as set.
+      def tmpdir_set?(target)
+        target.options['tmpdir'] != Bolt::Config::Transport::Choria::DEFAULTS['tmpdir']
+      end
+
       # Whether a path is absolute on POSIX (/tmp) or on Windows (C:\temp or D:/foo).
       def absolute_path?(path)
         path.start_with?('/') || path.match?(%r{\A[A-Za-z]:[\\/]})

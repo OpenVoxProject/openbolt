@@ -254,6 +254,19 @@ module Bolt
         windows_target?(target) ? "& #{command}" : command
       end
 
+      # Whether a task file gets its arguments as named PowerShell parameters
+      # on the target, which is a .ps1 file with the powershell input method
+      # on a Windows target, like with the WinRM transport. A task like that
+      # starts without an entry of the interpreters option.
+      #
+      # @param target [Bolt::Target] Used for platform detection
+      # @param path [String] Path to the task file
+      # @param input_method [String] The task's input method
+      # @return [Boolean]
+      def powershell_parameters?(target, path, input_method)
+        input_method == 'powershell' && windows_target?(target) && powershell_file?(path)
+      end
+
       # Whether a file is a PowerShell script, by its extension.
       #
       # @param path [String] Path to the file
@@ -273,7 +286,7 @@ module Bolt
       # @param interpreter_options [Hash{String => String}] File extension to interpreter path mapping
       # @return [String] The fully constructed shell command
       def build_task_command(target, remote_task_path, arguments, input_method, interpreter_options)
-        if input_method == 'powershell' && windows_target?(target) && powershell_file?(remote_task_path)
+        if powershell_parameters?(target, remote_task_path, input_method)
           # The arguments become the script's named parameters, like they
           # do with the WinRM transport
           return Bolt::Shell::Powershell::Snippets.json_functions +

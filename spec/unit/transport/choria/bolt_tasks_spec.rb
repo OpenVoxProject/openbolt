@@ -11,6 +11,8 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
 
   # The error the agent adds to the stdout of a task that exits 1 without an error of its own
   let(:agent_error) { { 'kind' => 'choria.tasks/task-error', 'msg' => 'The task errored with a code 1', 'details' => { 'exitcode' => 1 } } }
+  # Ends each error and warning about what the bolt_tasks route cannot do
+  let(:hint) { 'Set task-agent to shell, or pass --choria-task-agent shell, to run the task through the shell agent.' }
 
   # A Linux target and a Windows target, which run the 2 implementations of cross_platform_task
   shared_context 'a Linux and a Windows target for cross_platform_task' do
@@ -216,6 +218,70 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
 
       expect(results.map(&:target)).to contain_exactly(target, target2)
       expect(results.map(&:error_hash)).to all(include('kind' => 'bolt/path-traversal'))
+    end
+
+    it 'gives the targets of an implementation that has an interpreters entry the error before the first request, and runs the others' do
+      [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria interpreters], { '.ps1' => 'pwsh' }) }
+      requests = stub_bolt_tasks_job
+      requests_before_result = {}
+
+      results = transport.batch_task([target, target2], cross_platform_task, {}) do |event|
+        requests_before_result[event[:result].target] = requests.length if event[:type] == :node_result
+      end
+
+      expect(results.find { |result| result.target == target2 }.error_hash).to include(
+        'kind' => 'bolt/choria-unsupported-task',
+        'msg' => "The interpreters option has an entry for .ps1 files, which the bolt_tasks agent cannot apply to task mymod::crosstask. #{hint}"
+      )
+      expect(requests_before_result[target2]).to eq(0)
+      expect(requests.map { |request| request[:identities] }.uniq).to eq([['node1.example.com']])
+      expect(results.find { |result| result.target == target }.value).to eq('result' => 'ok')
+    end
+
+    it 'downloads and starts a .ps1 task without an input method on a Windows target with an interpreters entry for .ps1 files' do
+      inventory.set_config(target2, %w[choria interpreters], { '.ps1' => 'pwsh' })
+      ps1_task = Bolt::Task.new('mymod::crosstask', {}, [{ 'name' => 'crosstask.ps1', 'path' => '/path/to/crosstask.ps1' }])
+      requests = stub_bolt_tasks_job
+
+      result = transport.batch_task([target2], ps1_task, {}).first
+
+      expect(result.value).to eq('result' => 'ok')
+      expect(requests.filter_map { |request| request[:action] unless request[:action] == :task_status }).to eq(%i[download run_no_wait])
+      expect(requests.find { |request| request[:action] == :run_no_wait }).to include(input_method: 'powershell')
+    end
+
+    it 'refuses a .ps1 task with the powershell input method on a POSIX target with an interpreters entry for .ps1 files' do
+      inventory.set_config(target, %w[choria interpreters], { '.ps1' => 'pwsh' })
+      ps1_task = Bolt::Task.new('mymod::crosstask', { 'input_method' => 'powershell' },
+                                [{ 'name' => 'crosstask.ps1', 'path' => '/path/to/crosstask.ps1' }])
+      expect(mock_rpc_client).not_to receive(:download)
+
+      result = transport.batch_task([target], ps1_task, {}).first
+
+      expect(result.error_hash).to include(
+        'kind' => 'bolt/choria-unsupported-task',
+        'msg' => "The interpreters option has an entry for .ps1 files, which the bolt_tasks agent cannot apply to task mymod::crosstask. #{hint}"
+      )
+    end
+
+    { 'tmpdir' => '/var/tmp', 'cleanup' => false }.each do |option, value|
+      it "warns once that tmpdir and cleanup have no effect, and runs the task, when #{option} is #{value}" do
+        inventory.set_config(target, ['choria', option], value)
+        stub_bolt_tasks_job
+        expect(Bolt::Logger).to receive(:warn_once).with(
+          'choria_bolt_tasks_options',
+          "The tmpdir and cleanup options have no effect on a task that runs through the bolt_tasks agent. #{hint}"
+        )
+
+        expect(transport.batch_task([target], task, {}).first.value).to eq('result' => 'ok')
+      end
+    end
+
+    it 'does not warn about tmpdir and cleanup when both have their defaults' do
+      stub_bolt_tasks_job
+      expect(Bolt::Logger).not_to receive(:warn_once)
+
+      transport.batch_task([target], task, {})
     end
   end
 
