@@ -92,9 +92,12 @@ module Bolt
           Bolt::Result.for_task(target, data[:stdout], data[:stderr],
                                 data[:exitcode], name, position)
         elsif %w[command script].include?(action)
+          # The shell agent returns stdout and stderr separately, so
+          # merged_output cannot follow the order in which they were written
           Bolt::Result.for_command(
             target,
-            { 'stdout' => data[:stdout], 'stderr' => data[:stderr], 'exit_code' => data[:exitcode] },
+            { 'stdout' => data[:stdout], 'stderr' => data[:stderr], 'merged_output' => data[:stdout] + data[:stderr],
+              'exit_code' => data[:exitcode] },
             action, name, position
           )
         else

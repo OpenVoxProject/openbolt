@@ -46,7 +46,7 @@ describe Bolt::Transport::Choria do
   describe '#batch_command' do
     include_context 'choria multi-target'
 
-    it 'executes a command and returns stdout, stderr, exit_code' do
+    it 'executes a command and returns stdout, stderr, merged_output, exit_code' do
       stub_agents([target, target2], %w[rpcutil shell])
       stub_shell_start({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
       stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
@@ -58,7 +58,7 @@ describe Bolt::Transport::Choria do
 
       results = transport.batch_command([target, target2], 'echo hello', {}, [], &callback)
       expect(results.length).to eq(2)
-      results.each { |result| expect(result.value).to eq('stdout' => 'hello', 'stderr' => 'warn', 'exit_code' => 0) }
+      results.each { |result| expect(result.value).to eq('stdout' => 'hello', 'stderr' => 'warn', 'merged_output' => 'hellowarn', 'exit_code' => 0) }
 
       started_targets = events.select { |event| event[:type] == :node_start }.map { |event| event[:target] }
       finished_targets = events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }
@@ -347,7 +347,7 @@ describe Bolt::Transport::Choria do
     end
 
     describe 'run_as' do
-      let(:command_output) { { 'stdout' => 'ok', 'stderr' => '', 'exit_code' => 0 } }
+      let(:command_output) { { 'stdout' => 'ok', 'stderr' => '', 'merged_output' => 'ok', 'exit_code' => 0 } }
 
       before(:each) do
         stub_agents([target, target2], %w[rpcutil shell])
@@ -553,7 +553,7 @@ describe Bolt::Transport::Choria do
 
       results = transport.batch_script([target, target2], script_path, [], {}, [], &callback)
       expect(results.length).to eq(2)
-      results.each { |result| expect(result.value).to eq('stdout' => 'hello', 'stderr' => '', 'exit_code' => 0) }
+      results.each { |result| expect(result.value).to eq('stdout' => 'hello', 'stderr' => '', 'merged_output' => 'hello', 'exit_code' => 0) }
 
       starts = events.select { |event| event[:type] == :node_start }
       finishes = events.select { |event| event[:type] == :node_result }
