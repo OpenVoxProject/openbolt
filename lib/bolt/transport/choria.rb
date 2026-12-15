@@ -116,21 +116,31 @@ module Bolt
       # Group targets by collective so each batch uses a single RPC client
       # scope. MCollective RPC calls are published to a collective-specific
       # NATS subject, so targets in different collectives must be in separate
-      # batches. Most deployments have one collective, yielding one batch.
+      # batches. Targets of a collective are grouped further by the options
+      # the batch methods read from a batch's first target, so every target
+      # of a batch has the same value for each. Most deployments have one
+      # collective and the same options for every target, yielding one batch.
       # Bolt runs each batch in its own thread and @rpc_mutex serializes
       # the RPC calls across threads to prevent response misrouting.
       #
       # @param targets [Array<Bolt::Target>] All targets for this operation
-      # @return [Array<Array<Bolt::Target>>] Targets grouped by collective
+      # @return [Array<Array<Bolt::Target>>] Targets grouped by collective and batch options
       def batches(targets)
         # Populates @default_collective from the Choria config so targets
         # without an explicit collective are grouped correctly.
         configure_client(targets.first)
+        # Every option is part of the key, so that a value a batch method reads
+        # from a batch's first target is the value of every target of the
+        # batch. The exceptions are host and run-as, which are read for each
+        # target, collective, which is in the key through collective_for, and
+        # the options of the client, which is configured once for the process.
+        batch_options = Bolt::Config::Transport::Choria::OPTIONS -
+                        %w[brokers collective config-file host mcollective-certname run-as ssl-ca ssl-cert ssl-key]
         # A target without a host gets a batch of its own. batch_connected?
         # raises for it, and the executor gives an error that a batch raises
         # to every target of that batch.
         hostless, hosted = targets.partition { |target| choria_identity(target).nil? }
-        hosted.group_by { |target| collective_for(target) }.values + hostless.zip
+        hosted.group_by { |target| [collective_for(target), target.options.slice(*batch_options)] }.values + hostless.zip
       end
 
       # Override batch_task to handle multiple targets in one thread using the RPC.

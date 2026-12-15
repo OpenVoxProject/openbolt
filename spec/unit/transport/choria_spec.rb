@@ -210,6 +210,30 @@ describe Bolt::Transport::Choria do
       batches = transport.batches([target, hostless, target2])
       expect(batches).to contain_exactly([target, target2], [hostless])
     end
+
+    it 'puts targets of 1 collective into separate batches when they differ in an option a batch reads from its first target' do
+      values = { 'apply-timeout' => 10, 'broker-timeout' => 10, 'cleanup' => false, 'command-timeout' => 10,
+                 'file-transfer-timeout' => 10, 'interpreters' => { '.rb' => '/usr/bin/ruby' }, 'message-data-size' => 10,
+                 'puppet-environment' => 'staging', 'rpc-timeout' => 10, 'task-agent' => 'shell', 'task-timeout' => 10,
+                 'tmpdir' => '/var/tmp', 'upload-batch-size' => 10 }
+
+      values.each do |option, value|
+        other = inventory.get_target("choria://#{option}.example.com")
+        inventory.set_config(other, ['choria', option], value)
+
+        expect(transport.batches([target, other])).to eq([[target], [other]]), option
+      end
+    end
+
+    it 'keeps targets in 1 batch when they differ only in options that are read for each target' do
+      inventory.set_config(target, %w[choria command-timeout], 10)
+      inventory.set_config(target2, %w[choria command-timeout], 10)
+      inventory.set_config(target2, %w[choria run-as], 'root')
+      inventory.set_config(target, %w[choria host], 'a.example.com')
+      inventory.set_config(target2, %w[choria host], 'b.example.com')
+
+      expect(transport.batches([target, target2])).to eq([[target, target2]])
+    end
   end
 
   describe '#batch_task' do
