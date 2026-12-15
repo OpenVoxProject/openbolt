@@ -25,6 +25,8 @@ describe Bolt::Transport::Choria do
       inventory
     )
   end
+  # A .ps1 task whose metadata sets no input method
+  let(:ps1_task) { Bolt::Task.new('mymod::pstask', {}, [{ 'name' => 'pstask.ps1', 'path' => '/path/to/pstask.ps1' }]) }
 
   describe '#configure_client mcollective-certname' do
     before(:each) do
@@ -90,6 +92,29 @@ describe Bolt::Transport::Choria do
       expect {
         transport.select_implementation(target, linux_only_task)
       }.to raise_error(Bolt::Error, /No suitable implementation/)
+    end
+
+    it 'gives a .ps1 implementation without an input method both on a Linux target' do
+      stub_agents(target, %w[rpcutil shell], os_family: 'RedHat')
+      transport.discover_agents([target])
+
+      expect(transport.select_implementation(target, ps1_task)['input_method']).to eq('both')
+    end
+
+    it 'keeps the input method that the metadata of a .ps1 task sets on a Windows target' do
+      stub_agents(target, %w[rpcutil shell], os_family: 'windows')
+      transport.discover_agents([target])
+      stdin_task = Bolt::Task.new('mymod::pstask', { 'input_method' => 'stdin' }, ps1_task.files)
+
+      expect(transport.select_implementation(target, stdin_task)['input_method']).to eq('stdin')
+    end
+
+    it 'gives an implementation that is not a .ps1 and has no input method both on a Windows target' do
+      stub_agents(target, %w[rpcutil shell], os_family: 'windows')
+      transport.discover_agents([target])
+      ruby_task = Bolt::Task.new('mymod::rubytask', {}, [{ 'name' => 'rubytask.rb', 'path' => '/path/to/rubytask.rb' }])
+
+      expect(transport.select_implementation(target, ruby_task)['input_method']).to eq('both')
     end
   end
 
@@ -311,6 +336,17 @@ describe Bolt::Transport::Choria do
 
           expect(result.error_hash).to include(run_as_error(target, 'deploy'))
         end
+
+        it 'starts a .ps1 task without an input method with the powershell input method on a Windows target' do
+          stub_agents(target, %w[rpcutil bolt_tasks], os_family: 'windows')
+          allow(Digest::SHA256).to receive(:file).with('/path/to/pstask.ps1').and_return(instance_double(Digest::SHA256, hexdigest: 'abc123'))
+          allow(File).to receive(:size).with('/path/to/pstask.ps1').and_return(8)
+          requests = stub_bolt_tasks_job
+
+          transport.batch_task([target], ps1_task, {})
+
+          expect(requests.find { |request| request[:action] == :run_no_wait }).to include(input_method: 'powershell')
+        end
       end
 
       context 'with forced task-agent' do
@@ -361,6 +397,27 @@ describe Bolt::Transport::Choria do
           expect(result.value).to eq('result' => 'ok')
           expect(run_file).to include('& "C:\Windows\Temp\bolt-choria-test-uuid\wintask.ps1" @taskArgs')
           expect(JSON.parse(Base64.decode64(run_file[/FromBase64String\('([^']*)'\)/, 1]))).to eq('name' => 'value')
+        end
+
+        it 'passes a .ps1 task without an input method its arguments as named parameters on a Windows target via the shell agent' do
+          stub_agents(target, %w[rpcutil shell], os_family: 'windows')
+          inventory.set_config(target, %w[choria task-agent], 'shell')
+          allow(File).to receive(:binread).with('/path/to/pstask.ps1').and_return('param($name) Write-Output $name')
+          run_commands = []
+          allow(mock_rpc_client).to receive(:run) do |args|
+            run_commands << args[:command]
+            [make_shell_run_result(target)]
+          end
+          allow(mock_rpc_client).to receive_messages(
+            start: [make_shell_start_result(target, handle: 'h1')],
+            list: [make_shell_list_result(target, 'h1')],
+            statuses: [make_shell_statuses_result(target, 'h1', stdout: '{"result":"ok"}')]
+          )
+
+          transport.batch_task([target], ps1_task, { 'name' => 'value' })
+
+          expect(uploaded_files(run_commands)['C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'])
+            .to include('& "C:\Windows\Temp\bolt-choria-test-uuid\pstask.ps1" @taskArgs')
         end
 
         it 'returns error when forced agent is not available on target' do

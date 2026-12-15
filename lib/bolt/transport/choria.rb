@@ -67,6 +67,10 @@ module Bolt
       # implementation, but Choria discovers the OS at runtime via the
       # os.family fact. We pass only the detected platform's feature so
       # task.select_implementation picks the correct .ps1 or .sh file.
+      # A .ps1 file without an input method gets its parameters by name on a
+      # Windows target, like it does with the WinRM transport. On a POSIX
+      # target the powershell input method would give it no parameters, so
+      # it gets the default there.
       #
       # @param target [Bolt::Target] Target whose OS determines the implementation
       # @param task [Bolt::Task] Task with platform-specific implementations
@@ -74,7 +78,11 @@ module Bolt
       def select_implementation(target, task)
         features = windows_target?(target) ? ['powershell'] : ['shell']
         impl = task.select_implementation(target, features)
-        impl['input_method'] ||= default_input_method(impl['path'])
+        impl['input_method'] ||= if windows_target?(target) && powershell_file?(impl['path'])
+                                   'powershell'
+                                 else
+                                   default_input_method(impl['path'])
+                                 end
         impl
       end
 

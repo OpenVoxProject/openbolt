@@ -254,6 +254,14 @@ module Bolt
         windows_target?(target) ? "& #{command}" : command
       end
 
+      # Whether a file is a PowerShell script, by its extension.
+      #
+      # @param path [String] Path to the file
+      # @return [Boolean]
+      def powershell_file?(path)
+        File.extname(path).casecmp?('.ps1')
+      end
+
       # Build the full command string for task execution via the shell agent,
       # handling interpreter selection, environment variable injection, and
       # stdin piping.
@@ -265,7 +273,7 @@ module Bolt
       # @param interpreter_options [Hash{String => String}] File extension to interpreter path mapping
       # @return [String] The fully constructed shell command
       def build_task_command(target, remote_task_path, arguments, input_method, interpreter_options)
-        if input_method == 'powershell' && windows_target?(target) && File.extname(remote_task_path).casecmp?('.ps1')
+        if input_method == 'powershell' && windows_target?(target) && powershell_file?(remote_task_path)
           # The arguments become the script's named parameters, like they
           # do with the WinRM transport
           return Bolt::Shell::Powershell::Snippets.json_functions +
