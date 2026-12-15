@@ -88,6 +88,10 @@ describe Bolt::Config do
       config = Bolt::Config.new(project, {}, transport: 'winrm')
       expect(config.transport).to eq('winrm')
     end
+
+    it 'accepts a relative tmpdir from the command line, which goes to every transport that has the option' do
+      expect { Bolt::Config.new(project, {}, tmpdir: 'reltmp') }.not_to raise_error
+    end
   end
 
   describe "::from_project" do

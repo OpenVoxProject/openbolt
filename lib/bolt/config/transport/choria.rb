@@ -56,11 +56,6 @@ module Bolt
                   "task-agent must be one of #{VALID_AGENTS.join(', ')}, got '#{@config['task-agent']}'"
           end
 
-          if @config['tmpdir'] && !absolute_path?(@config['tmpdir'])
-            raise Bolt::ValidationError,
-                  "Choria tmpdir must be an absolute path, got '#{@config['tmpdir']}'"
-          end
-
           ssl_keys = %w[ssl-ca ssl-cert ssl-key]
           provided_ssl = ssl_keys.select { |k| @config[k] }
           if provided_ssl.any? && provided_ssl.length < ssl_keys.length
@@ -71,11 +66,6 @@ module Bolt
           end
 
           @config['interpreters'] = normalize_interpreters(@config['interpreters']) if @config['interpreters']
-        end
-
-        # Accept both POSIX absolute paths (/tmp) and Windows absolute paths (C:\temp).
-        def absolute_path?(path)
-          path.start_with?('/') || path.match?(Bolt::Transport::Choria::WINDOWS_PATH_REGEX)
         end
       end
     end

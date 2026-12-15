@@ -10,10 +10,6 @@ module Bolt
       # broker load.
       POLL_INTERVAL_SECONDS = 1
 
-      # Matches Windows absolute paths like C:\temp or D:/foo.
-      # Used by validate_file_name! and Config::Transport::Choria#absolute_path?.
-      WINDOWS_PATH_REGEX = %r{\A[A-Za-z]:[\\/]}
-
       def target_count(targets)
         count = targets.size
         "#{count} #{count == 1 ? 'target' : 'targets'}"
@@ -169,7 +165,7 @@ module Bolt
           )
         end
 
-        if name.start_with?('/') || name.match?(WINDOWS_PATH_REGEX)
+        if absolute_path?(name)
           raise Bolt::Error.new(
             "Absolute path not allowed in task file name: '#{name}'",
             'bolt/invalid-task-filename'
@@ -182,6 +178,11 @@ module Bolt
             'bolt/path-traversal'
           )
         end
+      end
+
+      # Whether a path is absolute on POSIX (/tmp) or on Windows (C:\temp or D:/foo).
+      def absolute_path?(path)
+        path.start_with?('/') || path.match?(%r{\A[A-Za-z]:[\\/]})
       end
 
       # Validate an environment variable key is safe for shell interpolation.

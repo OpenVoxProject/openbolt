@@ -84,6 +84,9 @@ module Bolt
         shell_targets, results = prepare_targets(targets, 'shell', result_opts, run_as: options[:run_as], &callback)
         return results if shell_targets.empty?
 
+        tmpdir_results = tmpdir_errors(shell_targets, result_opts, &callback)
+        return results + tmpdir_results if tmpdir_results.any?
+
         logger.debug { "Running script via shell agent on #{target_count(shell_targets)}" }
 
         first_target = shell_targets.first
@@ -136,6 +139,21 @@ module Bolt
         results
       end
 
+      # Error results for the targets when the tmpdir option of their batch,
+      # which every target of a batch shares, is not an absolute path.
+      #
+      # @param targets [Array<Bolt::Target>] The capable targets of one batch
+      # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
+      # @param callback [Proc] Called with :node_result events
+      # @return [Array<Bolt::Result>] An error result for each target, empty when the tmpdir is absolute
+      def tmpdir_errors(targets, result_opts, &callback)
+        tmpdir = targets.first.options['tmpdir']
+        return [] if tmpdir.nil? || absolute_path?(tmpdir)
+
+        error = error_output("Choria tmpdir must be an absolute path, got '#{tmpdir}'", 'bolt/validation-error')
+        emit_results(targets.to_h { |target| [target, error] }, **result_opts, &callback)
+      end
+
       # Generate a unique remote tmpdir path for batch operations.
       #
       # @param target [Bolt::Target] Target whose platform and tmpdir config determine the base path
@@ -186,6 +204,9 @@ module Bolt
       # @return [Array<Bolt::Result>] Results for all targets
       def run_task_via_shell(targets, task, arguments_by_target, result_opts, &callback)
         logger.debug { "Running task #{task.name} via shell agent on #{target_count(targets)}" }
+        tmpdir_results = tmpdir_errors(targets, result_opts, &callback)
+        return tmpdir_results if tmpdir_results.any?
+
         groups, results = group_by_implementation(targets, task, result_opts, &callback)
         all_pending = {}
         cleanup_entries = []

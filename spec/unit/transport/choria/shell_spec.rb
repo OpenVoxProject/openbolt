@@ -517,6 +517,46 @@ describe Bolt::Transport::Choria do
       expect(result.error_hash).to include(run_as_error(target, 'deploy'))
     end
 
+    it 'gives every target an error result and sends the shell agent nothing when the tmpdir is not an absolute path' do
+      stub_agents([target, target2], %w[rpcutil shell])
+      inventory.set_config(target, %w[choria tmpdir], 'reltmp')
+      inventory.set_config(target2, %w[choria tmpdir], 'reltmp')
+      expect(mock_rpc_client).not_to receive(:run)
+      expect(mock_rpc_client).not_to receive(:start)
+      events = []
+
+      results = transport.batch_script([target, target2], script_path, [], {}, []) { |event| events << event }
+
+      expect(results.map(&:target)).to contain_exactly(target, target2)
+      expect(results.map(&:error_hash))
+        .to all(include('kind' => 'bolt/validation-error', 'msg' => "Choria tmpdir must be an absolute path, got 'reltmp'"))
+      expect(events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }).to contain_exactly(target, target2)
+    end
+
+    it 'runs the script when the tmpdir option is nil' do
+      stub_agents(target, %w[rpcutil shell])
+      inventory.set_config(target, %w[choria tmpdir], nil)
+      stub_shell_run
+      stub_shell_start
+      stub_shell_list
+      stub_shell_status(stdout: 'hello')
+
+      result = transport.batch_script([target], script_path, [], {}, []).first
+
+      expect(result.value).to include('stdout' => 'hello', 'exit_code' => 0)
+    end
+
+    it 'keeps the result of a target without the agent and gives the error to the other when the tmpdir is not an absolute path' do
+      stub_agents(target, %w[rpcutil shell])
+      stub_agents(target2, %w[rpcutil])
+      [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria tmpdir], 'reltmp') }
+
+      results = transport.batch_script([target, target2], script_path, [], {}, [])
+
+      expect(results.to_h { |result| [result.target, result.error_hash['kind']] })
+        .to eq(target => 'bolt/validation-error', target2 => 'bolt/choria-agent-not-available')
+    end
+
     describe 'command building' do
       let(:run_commands) { [] }
 
@@ -869,6 +909,16 @@ describe Bolt::Transport::Choria do
     it 'uploads task file, makes executable, and runs it' do
       result = transport.batch_task([target], task, {}).first
       expect(result.value).to eq('result' => 'ok')
+    end
+
+    it 'gives the target an error result and sends the shell agent nothing when the tmpdir is not an absolute path' do
+      inventory.set_config(target, %w[choria tmpdir], 'reltmp')
+      expect(mock_rpc_client).not_to receive(:run)
+      expect(mock_rpc_client).not_to receive(:start)
+
+      result = transport.batch_task([target], task, {}).first
+
+      expect(result.error_hash).to include('kind' => 'bolt/validation-error', 'msg' => "Choria tmpdir must be an absolute path, got 'reltmp'")
     end
 
     it 'removes the tmpdir when an upload is interrupted' do
