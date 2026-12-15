@@ -700,17 +700,17 @@ describe Bolt::Transport::Choria do
       expect(events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }).to contain_exactly(target, target2)
     end
 
-    it 'runs the script when the tmpdir option is nil' do
-      stub_agents(target, %w[rpcutil shell])
-      inventory.set_config(target, %w[choria tmpdir], nil)
-      stub_shell_run
-      stub_shell_start
-      stub_shell_list
-      stub_shell_status(stdout: 'hello')
+    it 'gives every target an error result and sends the shell agent nothing when the tmpdir option is nil' do
+      stub_agents([target, target2], %w[rpcutil shell])
+      [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria tmpdir], nil) }
+      expect(mock_rpc_client).not_to receive(:run)
+      expect(mock_rpc_client).not_to receive(:start)
 
-      result = transport.batch_script([target], script_path, [], {}, []).first
+      results = transport.batch_script([target, target2], script_path, [], {}, [])
 
-      expect(result.value).to include('stdout' => 'hello', 'exit_code' => 0)
+      expect(results.map(&:target)).to contain_exactly(target, target2)
+      expect(results.map(&:error_hash))
+        .to all(include('kind' => 'bolt/validation-error', 'msg' => "Choria tmpdir must be an absolute path, got ''"))
     end
 
     it 'keeps the result of a target without the agent and gives the error to the other when the tmpdir is not an absolute path' do
@@ -952,7 +952,7 @@ describe Bolt::Transport::Choria do
         expect(results.find { |result| result.target == target2 }.error_hash)
           .to include('kind' => 'bolt/choria-no-response',
                       'msg' => 'No response from choria://node2.example.com for make tmpdir /tmp/bolt-choria-test-uuid')
-        expect(runs.last).to eq(['rm -rf /tmp/bolt-choria-test-uuid', %w[node1.example.com node2.example.com]])
+        expect(runs.last).to eq(['rm -rf -- /tmp/bolt-choria-test-uuid', %w[node1.example.com node2.example.com]])
       end
 
       it 'removes the tmpdir when the upload of the script is interrupted' do
@@ -965,7 +965,7 @@ describe Bolt::Transport::Choria do
         end
 
         expect { transport.batch_script([target], script_path, [], {}) }.to raise_error(Interrupt)
-        expect(commands.last).to eq('rm -rf /tmp/bolt-choria-test-uuid')
+        expect(commands.last).to eq('rm -rf -- /tmp/bolt-choria-test-uuid')
       end
     end
 
@@ -996,7 +996,7 @@ describe Bolt::Transport::Choria do
                                    transport.make_tmpdir_command(target, 'C:\Windows\Temp\bolt-choria-test-uuid'),
                                    a_string_starting_with("[IO.File]::WriteAllBytes('C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.sh', "),
                                    a_string_starting_with("[IO.File]::WriteAllBytes('C:\\Windows\\Temp\\bolt-choria-test-uuid\\bolt_run.ps1', "),
-                                   "Remove-Item -Recurse -Force -Path 'C:\\Windows\\Temp\\bolt-choria-test-uuid'"
+                                   "Remove-Item -LiteralPath 'C:\\Windows\\Temp\\bolt-choria-test-uuid' -Recurse -Force"
                                  ])
         expect(uploaded_files(run_commands)['C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'])
           .to eq("& 'C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.sh' 'x y'\nif (-not $?) { exit 1 }")
@@ -1217,7 +1217,7 @@ describe Bolt::Transport::Choria do
       end
 
       expect { transport.batch_task([target], task, {}) }.to raise_error(Interrupt)
-      expect(commands.last).to eq('rm -rf /tmp/bolt-choria-test-uuid')
+      expect(commands.last).to eq('rm -rf -- /tmp/bolt-choria-test-uuid')
     end
 
     it 'removes the tmpdir when building the task command raises after the uploads' do
@@ -1231,7 +1231,7 @@ describe Bolt::Transport::Choria do
 
       expect(result.error_hash).to include('kind' => 'bolt/invalid-env-var-name',
                                            'msg' => /Unsafe environment variable name 'PT_a;b' in task argument/)
-      expect(commands.last).to eq('rm -rf /tmp/bolt-choria-test-uuid')
+      expect(commands.last).to eq('rm -rf -- /tmp/bolt-choria-test-uuid')
     end
 
     it 'creates, uses and removes the tmpdir it generated' do
@@ -1254,7 +1254,7 @@ describe Bolt::Transport::Choria do
                                   a_string_matching(%r{\| base64 -d > /tmp/bolt-choria-uuid-1/mytask\.sh\z}),
                                   'chmod u+x /tmp/bolt-choria-uuid-1/mytask.sh',
                                   a_string_matching(%r{\| base64 -d > /tmp/bolt-choria-uuid-1/bolt_run\.sh\z}),
-                                  'rm -rf /tmp/bolt-choria-uuid-1'
+                                  'rm -rf -- /tmp/bolt-choria-uuid-1'
                                 ])
       expect(start_command).to eq('sh /tmp/bolt-choria-uuid-1/bolt_run.sh')
       expect(uploaded_files(commands)['/tmp/bolt-choria-uuid-1/bolt_run.sh']).to include('/tmp/bolt-choria-uuid-1/mytask.sh')
@@ -1329,7 +1329,7 @@ describe Bolt::Transport::Choria do
       expect(results.find { |result| result.target == target2 }.error_hash)
         .to include('kind' => 'bolt/choria-no-response',
                     'msg' => 'No response from choria://node2.example.com for make tmpdir /tmp/bolt-choria-test-uuid')
-      expect(runs.last).to eq(['rm -rf /tmp/bolt-choria-test-uuid', %w[node1.example.com node2.example.com]])
+      expect(runs.last).to eq(['rm -rf -- /tmp/bolt-choria-test-uuid', %w[node1.example.com node2.example.com]])
     end
 
     it 'stages the task and starts it once for targets with different arguments, each with its own run file' do
@@ -1359,7 +1359,7 @@ describe Bolt::Transport::Choria do
                               ['chmod u+x /tmp/bolt-choria-test-uuid/mytask.sh', both],
                               [a_string_ending_with('| base64 -d > /tmp/bolt-choria-test-uuid/bolt_run.sh'), ['node1.example.com']],
                               [a_string_ending_with('| base64 -d > /tmp/bolt-choria-test-uuid/bolt_run.sh'), ['node2.example.com']],
-                              ['rm -rf /tmp/bolt-choria-test-uuid', both]
+                              ['rm -rf -- /tmp/bolt-choria-test-uuid', both]
                             ])
       run_files = runs[3..4].map { |command, _identities| uploaded_files([command])['/tmp/bolt-choria-test-uuid/bolt_run.sh'] }
       expect(run_files).to match([include('PT_param=value1'), include('PT_param=value2')])
@@ -1396,9 +1396,9 @@ describe Bolt::Transport::Choria do
       results = transport.batch_task([target2, target], stdin_and_env_task, { 'a;b' => 'value' })
 
       expect(results.map { |result| result.error_hash['kind'] }).to eq(['bolt/invalid-env-var-name'] * 2)
-      expect(runs.last(2)).to contain_exactly(["Remove-Item -Recurse -Force -Path 'C:\\Windows\\Temp\\bolt-choria-test-uuid'",
+      expect(runs.last(2)).to contain_exactly(["Remove-Item -LiteralPath 'C:\\Windows\\Temp\\bolt-choria-test-uuid' -Recurse -Force",
                                                ['node2.example.com']],
-                                              ['rm -rf /tmp/bolt-choria-test-uuid', ['node1.example.com']])
+                                              ['rm -rf -- /tmp/bolt-choria-test-uuid', ['node1.example.com']])
     end
 
     it 'stages a run file of its own platform on each platform of an implementation that both select' do
@@ -1807,7 +1807,7 @@ describe Bolt::Transport::Choria do
 
         transport.cleanup_tmpdir([target], 'C:\Windows\Temp\bolt-choria-test-uuid')
 
-        expect(scripts).to eq(["Remove-Item -Recurse -Force -Path 'C:\\Windows\\Temp\\bolt-choria-test-uuid'"])
+        expect(scripts).to eq(["Remove-Item -LiteralPath 'C:\\Windows\\Temp\\bolt-choria-test-uuid' -Recurse -Force"])
       end
 
       it 'refuses to delete a backslash path whose last part does not start with bolt-choria-' do
@@ -2095,7 +2095,7 @@ describe Bolt::Transport::Choria do
 
       expect(results.map { |result| result.value['stdout'] }).to eq(%w[ok ok])
       expect(removals).to eq([[%w[node1.example.com node2.example.com],
-                               "rm -rf /var/run/mcollective-shell/#{handle} /var/run/mcollective-shell/#{handle2}"]])
+                               "rm -rf -- /var/run/mcollective-shell/#{handle} /var/run/mcollective-shell/#{handle2}"]])
     end
 
     it 'keeps the directory of a job that timed out' do
@@ -2110,7 +2110,7 @@ describe Bolt::Transport::Choria do
       results = transport.batch_command([target, target2], 'hostname', {})
 
       expect(results.find { |result| result.target == target2 }.error_hash['kind']).to eq('bolt/choria-command-timeout')
-      expect(removals).to eq([[%w[node1.example.com], "rm -rf /var/run/mcollective-shell/#{handle}"]])
+      expect(removals).to eq([[%w[node1.example.com], "rm -rf -- /var/run/mcollective-shell/#{handle}"]])
     end
 
     it 'keeps the directory on a target that stopped answering' do
@@ -2121,7 +2121,7 @@ describe Bolt::Transport::Choria do
       results = transport.batch_command([target, target2], 'hostname', {})
 
       expect(results.find { |result| result.target == target2 }.error_hash['kind']).to eq('bolt/choria-no-response')
-      expect(removals).to eq([[%w[node1.example.com], "rm -rf /var/run/mcollective-shell/#{handle}"]])
+      expect(removals).to eq([[%w[node1.example.com], "rm -rf -- /var/run/mcollective-shell/#{handle}"]])
     end
 
     it 'keeps the results and warns when the removal fails' do
@@ -2150,7 +2150,7 @@ describe Bolt::Transport::Choria do
 
       expect(removals.to_h.keys).to contain_exactly(%w[node1.example.com], %w[node2.example.com])
       expect(removals.to_h[%w[node1.example.com]]).to start_with('powershell.exe ')
-      expect(removals.to_h[%w[node2.example.com]]).to eq("rm -rf /var/run/mcollective-shell/#{handle2}")
+      expect(removals.to_h[%w[node2.example.com]]).to eq("rm -rf -- /var/run/mcollective-shell/#{handle2}")
     end
 
     it 'removes the directories in groups of SHELL_JOB_DIR_BATCH_SIZE' do
@@ -2160,8 +2160,8 @@ describe Bolt::Transport::Choria do
 
       transport.batch_command([target, target2], 'hostname', {})
 
-      expect(removals).to eq([[%w[node1.example.com], "rm -rf /var/run/mcollective-shell/#{handle}"],
-                              [%w[node2.example.com], "rm -rf /var/run/mcollective-shell/#{handle2}"]])
+      expect(removals).to eq([[%w[node1.example.com], "rm -rf -- /var/run/mcollective-shell/#{handle}"],
+                              [%w[node2.example.com], "rm -rf -- /var/run/mcollective-shell/#{handle2}"]])
     end
 
     it 'removes the directories under the agent path on Windows targets' do
@@ -2182,7 +2182,7 @@ describe Bolt::Transport::Choria do
 
       transport.batch_command([target, target2], 'hostname', {})
 
-      expect(removals).to eq([[%w[node2.example.com], "rm -rf /var/run/mcollective-shell/#{handle2}"]])
+      expect(removals).to eq([[%w[node2.example.com], "rm -rf -- /var/run/mcollective-shell/#{handle2}"]])
     end
 
     it 'leaves out a handle with more text after the UUID' do
@@ -2191,7 +2191,7 @@ describe Bolt::Transport::Choria do
 
       transport.batch_command([target, target2], 'hostname', {})
 
-      expect(removals).to eq([[%w[node2.example.com], "rm -rf /var/run/mcollective-shell/#{handle2}"]])
+      expect(removals).to eq([[%w[node2.example.com], "rm -rf -- /var/run/mcollective-shell/#{handle2}"]])
     end
 
     it 'keeps the directory of a target whose cleanup option is off' do
@@ -2201,7 +2201,7 @@ describe Bolt::Transport::Choria do
 
       transport.batch_command([target, target2], 'hostname', {})
 
-      expect(removals).to eq([[%w[node2.example.com], "rm -rf /var/run/mcollective-shell/#{handle2}"]])
+      expect(removals).to eq([[%w[node2.example.com], "rm -rf -- /var/run/mcollective-shell/#{handle2}"]])
     end
 
     it 'keeps the directories when cleanup is false' do

@@ -11,6 +11,9 @@ module Bolt
       # that removes job directories goes to every target of its group.
       SHELL_HANDLE_PATTERN = /\A\h{8}-\h{4}-\h{4}-\h{4}-\h{12}\z/
 
+      # The start of a generated tmpdir name, which a UUID follows.
+      TMPDIR_NAME_PREFIX = 'bolt-choria-'
+
       # Job directories removed per shell.run call. 40 Windows paths stay
       # well inside the shell DDL's 10,240-character command limit after
       # the PowerShell wrapper's UTF-16LE base64 encoding.
@@ -220,7 +223,7 @@ module Bolt
       # @return [Array<Bolt::Result>] An error result for each target, empty when the tmpdir is absolute
       def tmpdir_errors(targets, result_opts, &callback)
         tmpdir = targets.first.options['tmpdir']
-        return [] if tmpdir.nil? || absolute_path?(tmpdir)
+        return [] if tmpdir_base(targets.first)
 
         error = error_output("Choria tmpdir must be an absolute path, got '#{tmpdir}'", 'bolt/validation-error')
         emit_results(targets.to_h { |target| [target, error] }, **result_opts, &callback)
@@ -231,9 +234,36 @@ module Bolt
       # @param target [Bolt::Target] Target whose platform and tmpdir config determine the base path
       # @return [String] Absolute path to a unique temporary directory
       def generate_tmpdir_path(target)
+        join_path(target, tmpdir_base(target), "#{TMPDIR_NAME_PREFIX}#{SecureRandom.uuid}")
+      end
+
+      # The directory that the tmpdirs of a target go into, which is
+      # C:\Windows\Temp on a Windows target with the default /tmp.
+      #
+      # @param target [Bolt::Target] Target whose platform and tmpdir config determine the base
+      # @return [String, nil] The base, or nil when the tmpdir option is not an absolute path
+      def tmpdir_base(target)
         base = target.options['tmpdir']
-        base = 'C:\Windows\Temp' if base == '/tmp' && windows_target?(target)
-        join_path(target, base, "bolt-choria-#{SecureRandom.uuid}")
+        return nil unless base && absolute_path?(base)
+
+        base == '/tmp' && windows_target?(target) ? 'C:\Windows\Temp' : base
+      end
+
+      # Whether a path is a tmpdir that the transport builds for the target,
+      # which is its absolute tmpdir base joined with 1 generated name.
+      # cleanup_dir_command builds a recursive removal only for a path that
+      # passes, so this must never accept anything else. If it accepted a
+      # path built from an empty or wrong value, for example /bolt-choria-x
+      # from a nil tmpdir, the removal would delete a directory that this run
+      # did not create on every target of the cleanup.
+      #
+      # @param target [Bolt::Target] Target whose platform and tmpdir config decide the paths
+      # @param path [String, nil] The path to check. nil is not a tmpdir.
+      # @return [Boolean]
+      def transport_tmpdir?(target, path)
+        base = tmpdir_base(target)
+        name = path.to_s.rpartition(%r{[/\\]}).last
+        !base.nil? && name.match?(/\A#{TMPDIR_NAME_PREFIX}[A-Za-z0-9_-]+\z/o) && path == join_path(target, base, name)
       end
 
       # Clean up a remote tmpdir on targets, logging per-target failures.
@@ -247,9 +277,7 @@ module Bolt
           return
         end
 
-        # A Windows target's tmpdir is joined with backslashes, which
-        # File.basename does not split on when the controller runs on Linux.
-        unless tmpdir.split(%r{[/\\]}).last.to_s.start_with?('bolt-choria-')
+        unless transport_tmpdir?(targets.first, tmpdir)
           logger.warn { "Refusing to delete unexpected tmpdir path: #{tmpdir}" }
           return
         end

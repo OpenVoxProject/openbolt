@@ -55,33 +55,52 @@ module Bolt
         windows_target?(target) ? nil : "chmod u+x #{Shellwords.shellescape(path)}"
       end
 
-      # Build a recursive directory removal command.
+      # Build a recursive removal command for a tmpdir that the transport
+      # built for the target, and raise for any other path. On Windows it
+      # names the exact path, since -Path would read [ and ] in the tmpdir
+      # option as wildcards and could match another directory.
       #
-      # @param target [Bolt::Target] Used for platform detection
-      # @param path [String] Absolute path to the directory
+      # @param target [Bolt::Target] Target whose platform and tmpdir config decide the command and the path it accepts
+      # @param path [String] Absolute path to the tmpdir
       # @return [String] Shell command
       def cleanup_dir_command(target, path)
+        unless transport_tmpdir?(target, path)
+          raise Bolt::Error.new(
+            "Refusing to remove #{path.inspect}, which is not a tmpdir that the Choria transport built for #{target.safe_name}",
+            'bolt/choria-unexpected-path'
+          )
+        end
+
         windows_target?(target) ?
-          "Remove-Item -Recurse -Force -Path '#{ps_escape(path)}'" :
-          "rm -rf #{Shellwords.shellescape(path)}"
+          "Remove-Item -LiteralPath '#{ps_escape(path)}' -Recurse -Force" :
+          "rm -rf -- #{Shellwords.shellescape(path)}"
       end
 
       # Build a command that removes the shell agent's job directories for
-      # the given handles, under the agent's default state path. A handle
-      # without a directory on the target is skipped, so 1 command can
-      # contain the handles of every target it goes to. On Windows a failed
-      # removal stops the command, so it exits 1 like a failed rm does.
+      # the given handles, under the agent's default state path, and raise
+      # for a handle that is not a UUID. A handle without a directory on the
+      # target is skipped, so 1 command can contain the handles of every
+      # target it goes to. On Windows a failed removal stops the command, so
+      # it exits 1 like a failed rm does.
       #
       # @param target [Bolt::Target] Used for platform detection
-      # @param handles [Array<String>] Job handles, each checked to be a UUID
+      # @param handles [Array<String>] Job handles
       # @return [String] Shell command
       def remove_job_dirs_command(target, handles)
+        unexpected = handles.grep_v(SHELL_HANDLE_PATTERN)
+        unless unexpected.empty?
+          raise Bolt::Error.new(
+            "Refusing to remove the shell job directories of handles #{unexpected.inspect}, which are not UUIDs",
+            'bolt/choria-unexpected-path'
+          )
+        end
+
         if windows_target?(target)
           paths = handles.map { |handle| "'C:/ProgramData/mcollective-shell/#{handle}'" }.join(', ')
           "foreach ($path in @(#{paths})) { if (Test-Path -LiteralPath $path) { " \
             'Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop } }'
         else
-          "rm -rf #{handles.map { |handle| "/var/run/mcollective-shell/#{handle}" }.join(' ')}"
+          "rm -rf -- #{handles.map { |handle| "/var/run/mcollective-shell/#{handle}" }.join(' ')}"
         end
       end
 
@@ -211,12 +230,17 @@ module Bolt
       end
 
       # Join path segments using the target platform's separator.
-      # Normalizes embedded forward slashes to backslashes on Windows.
+      # Normalizes embedded forward slashes to backslashes on Windows. Raises
+      # for a nil or empty segment, which only a missing value can give.
       #
       # @param target [Bolt::Target] Used for platform detection
       # @param parts [Array<String>] Path segments to join
       # @return [String] Joined path
       def join_path(target, *parts)
+        if parts.any? { |part| part.nil? || part.empty? }
+          raise Bolt::Error.new("Cannot build a path from #{parts.inspect}, which has a nil or empty part", 'bolt/choria-empty-path-part')
+        end
+
         sep = windows_target?(target) ? '\\' : '/'
         parts = parts.map { |part| part.tr('/', sep) } if sep != '/'
         parts.join(sep)
