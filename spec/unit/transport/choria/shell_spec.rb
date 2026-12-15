@@ -2,10 +2,12 @@
 
 require 'spec_helper'
 require 'bolt_spec/choria'
+require 'bolt_spec/sensitive'
 
 describe Bolt::Transport::Choria do
   include_context 'choria transport'
   include_context 'choria task'
+  include BoltSpec::Sensitive
 
   describe '#generate_tmpdir_path' do
     it 'generates a path under the target tmpdir with a uuid suffix' do
@@ -938,6 +940,52 @@ describe Bolt::Transport::Choria do
                             %w[node2.example.com] => ['C:\Windows\Temp\bolt-choria-test-uuid\test_script.sh',
                                                       'C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'])
       expect(results.map(&:value)).to all(include('stdout' => 'hello'))
+    end
+
+    context 'with a PowerShell script and pwsh_params' do
+      let(:script_path) { '/tmp/test_script.ps1' }
+
+      it 'passes the hash as named parameters on a Windows target and runs the script without them on a POSIX target' do
+        stub_agents(target, %w[rpcutil shell])
+        stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+        run_commands = []
+        allow(mock_rpc_client).to receive(:run) do |args|
+          run_commands << args[:command]
+          mock_rpc_client.options[:filter]['identity'].map { |identity| make_shell_run_result(identity) }
+        end
+        stub_shell_start({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+        stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+        stub_shell_status({ target => { handle: 'h1', stdout: 'hello' }, target2 => { handle: 'h2', stdout: 'hello' } })
+        options = { pwsh_params: { 'Name' => 'value', 'Password' => make_sensitive('s3cret') }, env_vars: { 'MY_VAR' => 'v' } }
+
+        transport.batch_script([target, target2], script_path, [], options, [])
+
+        files = uploaded_files(run_commands)
+        windows_run_file = files['C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1']
+        expect(windows_run_file).to start_with("$env:MY_VAR = 'v'; function ConvertFrom-PSCustomObject")
+        expect(windows_run_file).to include('& "C:\Windows\Temp\bolt-choria-test-uuid\test_script.ps1" @taskArgs')
+        expect(JSON.parse(Base64.decode64(windows_run_file[/FromBase64String\('([^']*)'\)/, 1])))
+          .to eq('Name' => 'value', 'Password' => 's3cret')
+        expect(files['/tmp/bolt-choria-test-uuid/bolt_run.sh'])
+          .to eq("rm -f -- \"$0\"\nexec /usr/bin/env MY_VAR=v /tmp/bolt-choria-test-uuid/test_script.ps1\n")
+      end
+    end
+
+    it 'runs a script that is not a .ps1 with its ordinary command and without pwsh_params on a Windows target' do
+      stub_agents(target, %w[rpcutil shell], os_family: 'windows')
+      run_commands = []
+      allow(mock_rpc_client).to receive(:run) do |args|
+        run_commands << args[:command]
+        [make_shell_run_result(target)]
+      end
+      stub_shell_start({ target => { handle: 'h1' } })
+      stub_shell_list({ target => { handle: 'h1' } })
+      stub_shell_status({ target => { handle: 'h1', stdout: 'hello' } })
+
+      transport.batch_script([target], script_path, [], { pwsh_params: { 'Name' => 'value' } }, [])
+
+      expect(uploaded_files(run_commands)['C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'])
+        .to eq("& 'C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.sh'\nif (-not $?) { exit 1 }")
     end
 
     it 'uploads the run file of every platform of a batch before it starts the script on any' do

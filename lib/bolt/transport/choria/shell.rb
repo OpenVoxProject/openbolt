@@ -86,7 +86,7 @@ module Bolt
       # @param targets [Array<Bolt::Target>] Targets in a single collective batch
       # @param script [String] Local path to the script file
       # @param arguments [Array<String>] Command-line arguments to pass to the script
-      # @param options [Hash] Execution options, supports :script_interpreter, :env_vars and :run_as
+      # @param options [Hash] Execution options, supports :script_interpreter, :env_vars, :pwsh_params, and :run_as
       # @param position [Array] Positional info for result tracking
       # @param callback [Proc] Called with :node_start and :node_result events
       # @return [Array<Bolt::Result>] Results for all targets
@@ -102,6 +102,7 @@ module Bolt
           logger.debug { "Running script via shell agent on #{target_count(shell_targets)}" }
 
           arguments = unwrap_sensitive_args(arguments)
+          pwsh_params = unwrap_sensitive_args(options[:pwsh_params])
           timeout = shell_targets.first.options['command-timeout']
           interpreter = select_interpreter(script, shell_targets.first.options['interpreters']) if options[:script_interpreter]
 
@@ -112,9 +113,14 @@ module Bolt
             first_target = platform_targets.first
             tmpdir = generate_tmpdir_path(first_target)
             remote_path = join_path(first_target, tmpdir, File.basename(script))
-            cmd_parts = [executable_command(first_target, remote_path, interpreter)]
-            cmd_parts += arguments.map { |arg| escape_arg(first_target, arg) }
-            command = prepend_env_vars(first_target, cmd_parts.join(' '), options[:env_vars], 'run_script env_vars')
+            command = if pwsh_params && windows_target?(first_target) && powershell_file?(remote_path)
+                        powershell_params_command(remote_path, pwsh_params)
+                      else
+                        cmd_parts = [executable_command(first_target, remote_path, interpreter)]
+                        cmd_parts += arguments.map { |arg| escape_arg(first_target, arg) }
+                        cmd_parts.join(' ')
+                      end
+            command = prepend_env_vars(first_target, command, options[:env_vars], 'run_script env_vars')
             [platform_targets, tmpdir, remote_path, command]
           end
 

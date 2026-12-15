@@ -275,6 +275,18 @@ module Bolt
         File.extname(path).casecmp?('.ps1')
       end
 
+      # Build the command that runs a PowerShell script with the arguments as
+      # its named parameters, like the PowerShell shell does for a task and
+      # for a script with pwsh_params.
+      #
+      # @param path [String] Absolute path to the .ps1 file on the remote node
+      # @param arguments [Hash] Parameter names to values
+      # @return [String] PowerShell command
+      def powershell_params_command(path, arguments)
+        Bolt::Shell::Powershell::Snippets.json_functions +
+          Bolt::Shell::Powershell::Snippets.ps_task(path, arguments)
+      end
+
       # Build the full command string for task execution via the shell agent,
       # handling interpreter selection, environment variable injection, and
       # stdin piping.
@@ -289,8 +301,7 @@ module Bolt
         if powershell_parameters?(target, remote_task_path, input_method)
           # The arguments become the script's named parameters, like they
           # do with the WinRM transport
-          return Bolt::Shell::Powershell::Snippets.json_functions +
-                 Bolt::Shell::Powershell::Snippets.ps_task(remote_task_path, arguments)
+          return powershell_params_command(remote_task_path, arguments)
         end
 
         interpreter = select_interpreter(remote_task_path, interpreter_options)
