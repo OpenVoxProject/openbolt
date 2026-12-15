@@ -870,13 +870,15 @@ module Bolt
                            config.default_inventoryfile
                          end
 
-      inventory_cli_opts = %i[authentication escalation transports].each_with_object([]) do |key, acc|
+      inventory_cli_opts = %i[authentication escalation transports choria].each_with_object([]) do |key, acc|
         acc.concat(Bolt::BoltOptionParser::OPTIONS[key])
       end
 
-      inventory_cli_opts.concat(%w[no-host-key-check no-ssl no-ssl-verify no-tty])
+      inventory_cli_opts.concat(%w[no-host-key-check no-ssl no-ssl-verify no-tty choria-task-agent])
 
-      conflicting_options = Set.new(opts.keys.map(&:to_s)).intersection(inventory_cli_opts)
+      # The Choria flags store their options without the choria- prefix
+      cli_flags = opts.keys.map { |key| inventory_cli_opts.include?("choria-#{key}") ? "choria-#{key}" : key.to_s }
+      conflicting_options = Set.new(cli_flags).intersection(inventory_cli_opts)
 
       if inventory_source && conflicting_options.any?
         Bolt::Logger.warn(
