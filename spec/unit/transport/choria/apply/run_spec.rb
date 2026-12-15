@@ -223,6 +223,34 @@ describe Bolt::Transport::Choria::Apply::Run do
     end
   end
 
+  describe 'the options it cannot apply' do
+    let(:warning) do
+      'The tmpdir option and an interpreters entry for .rb files have no effect on an apply block, apply_prep, or get_resources ' \
+        'over the Choria transport. The openbolt_apply Choria agent keeps their files in its own job directory and runs them ' \
+        'with the Ruby of the OpenVox agent.'
+    end
+
+    { 'tmpdir' => '/var/tmp', 'interpreters' => { '.rb' => '/usr/bin/ruby' } }.each do |option, value|
+      it "warns once that tmpdir and an interpreters entry for .rb files have no effect, and runs the job, when #{option} is set" do
+        [target, target2].each { |each_target| inventory.set_config(each_target, ['choria', option], value) }
+        stub_apply_job(target => { stdout: report }, target2 => { stdout: report })
+        expect(Bolt::Logger).to receive(:warn_once).with('choria_apply_options', warning)
+
+        results = transport.batch_task([target, target2], task, arguments)
+
+        expect(results.count(&:ok?)).to eq(2)
+      end
+    end
+
+    it 'does not warn with the default tmpdir and an interpreters entry for another extension' do
+      inventory.set_config(target, %w[choria interpreters], { '.sh' => '/bin/bash' })
+      stub_apply_job(target => { stdout: report })
+      expect(Bolt::Logger).not_to receive(:warn_once)
+
+      transport.batch_task([target], task, arguments)
+    end
+  end
+
   describe 'cleanup' do
     it 'goes in 1 request to the targets whose own option is on and to a timed out target whose option is off, and to no other' do
       inventory.set_config(target2, %w[choria cleanup], false)

@@ -73,6 +73,25 @@ describe Bolt::Transport::Choria do
       expect(library.clients.last.arguments).to include(rpc_timeout: 300, message_data_size: 512, upload_batch_size: 256)
     end
 
+    it 'warns once that tmpdir has no effect, and uploads, when tmpdir is set' do
+      [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria tmpdir], '/var/tmp') }
+      expect(Bolt::Logger).to receive(:warn_once).with(
+        'choria_upload_tmpdir',
+        'The tmpdir option has no effect on an upload over the Choria transport. The file_transfer agent writes a file under a ' \
+        'temporary name next to its destination.'
+      )
+
+      results = transport.batch_upload([target, target2], source, destination)
+
+      expect(results.map(&:ok?)).to eq([true, true])
+    end
+
+    it 'does not warn about tmpdir when it has its default' do
+      expect(Bolt::Logger).not_to receive(:warn_once)
+
+      transport.batch_upload([target], source, destination)
+    end
+
     it 'fires node_start and node_result for every target' do
       events = []
 
