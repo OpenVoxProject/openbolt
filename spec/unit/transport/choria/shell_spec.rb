@@ -165,6 +165,45 @@ describe Bolt::Transport::Choria do
       expect(result.error_hash['msg']).to match(/shell.*agent.*not available/)
     end
 
+    it 'asks the targets without the shell agent again in the next command' do
+      stub_agents([target, target2], %w[rpcutil])
+      first_results = transport.batch_command([target, target2], 'hostname')
+
+      # target has the shell agent now and target2 does not answer
+      allow(mock_rpc_client).to receive(:agent_inventory)
+        .and_return([make_rpc_result(sender: target, data: { agents: [{ 'agent' => 'shell', 'version' => '1.2.1' }] })])
+      stub_shell_start
+      stub_shell_list
+      stub_shell_status(stdout: 'node1')
+
+      results = transport.batch_command([target, target2], 'hostname')
+
+      expect(first_results.map { |result| result.error_hash['kind'] }).to eq(['bolt/choria-agent-not-available'] * 2)
+      expect(results.find { |result| result.target == target }.value['stdout']).to eq('node1')
+      expect(results.find { |result| result.target == target2 }.error_hash['msg'])
+        .to eq('No response from choria://node2.example.com for rpcutil.agent_inventory')
+    end
+
+    it 'keeps the platform of a Windows target that is asked again for its agents, and does not ask for the platform again' do
+      stub_agents(target, %w[rpcutil], os_family: 'windows')
+      transport.batch_command([target], 'hostname')
+
+      allow(mock_rpc_client).to receive(:agent_inventory)
+        .and_return([make_rpc_result(sender: target, data: { agents: [{ 'agent' => 'shell', 'version' => '1.2.1' }] })])
+      expect(mock_rpc_client).not_to receive(:get_fact)
+      started = nil
+      allow(mock_rpc_client).to receive(:start) do |args|
+        started = args[:command]
+        [make_shell_start_result(target)]
+      end
+      stub_shell_list
+      stub_shell_status(stdout: 'node1')
+
+      transport.batch_command([target], 'hostname')
+
+      expect(started).to start_with('powershell.exe -NoProfile -NonInteractive -EncodedCommand ')
+    end
+
     it 'fires error for targets without shell agent' do
       stub_agents(target, %w[rpcutil shell])
       stub_agents(target2, %w[rpcutil])

@@ -261,16 +261,23 @@ module Bolt
         return [[], emit_results(host_errors, **result_opts, &callback)] if targets.empty?
 
         configure_client(targets.first)
-        discovery_failures = discover_agents(targets)
+        # A plan can install the agent after an earlier operation found it
+        # missing, so a target that is not known to have the agent is asked,
+        # also when an earlier discovery answered for it
+        discovery_failures = discover_agents(targets.reject { |target| has_agent?(target, agent_name) })
 
         capable, incapable = targets.partition { |target| has_agent?(target, agent_name) }
 
+        # A failure of this discovery comes before an earlier answer, so a
+        # target that was asked again and did not answer reports that
         agent_errors = incapable.each_with_object({}) do |target, errors|
-          errors[target] = if discovered?(target)
+          errors[target] = if discovery_failures.key?(target)
+                             discovery_failures[target]
+                           elsif discovered?(target)
                              message = ["The '#{agent_name}' agent is not available on #{target.safe_name}.", hint].compact.join(' ')
                              error_output(message, 'bolt/choria-agent-not-available')
                            else
-                             discovery_failures[target] || undiscovered_error(target)
+                             undiscovered_error(target)
                            end
         end
 

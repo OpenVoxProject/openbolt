@@ -111,15 +111,6 @@ describe Bolt::Transport::Choria do
       expect(transport.has_agent?(target2, 'rpcutil')).to be false
     end
 
-    it 'uses cache for already-discovered targets' do
-      stub_agents([target, target2], %w[rpcutil])
-
-      transport.discover_agents([target, target2])
-
-      expect(mock_rpc_client).not_to receive(:agent_inventory)
-      transport.discover_agents([target, target2])
-    end
-
     it 'discards responses from unexpected senders' do
       legit = make_rpc_result(sender: target, data: {
                                 agents: [{ 'agent' => 'rpcutil', 'version' => '1.0.0' },
