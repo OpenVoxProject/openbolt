@@ -163,7 +163,7 @@ module Bolt
           if target.options['cleanup']
             rmdir(@tmpdir)
           else
-            Bolt::Logger.warn("Skipping cleanup of tmpdir '#{@tmpdir}'", "skip_cleanup")
+            Bolt::Logger.warn("skip_cleanup", "Skipping cleanup of tmpdir '#{@tmpdir}'")
           end
         end
       end

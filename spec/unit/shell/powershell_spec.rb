@@ -102,6 +102,16 @@ describe Bolt::Shell::Powershell do
     end
   end
 
+  describe "#with_tmpdir" do
+    it "warns with the skip_cleanup ID when cleanup is off" do
+      inventory.set_config(target, %w[winrm cleanup], false)
+      allow(shell).to receive(:make_tmpdir).and_return('C:\temp\abc')
+
+      shell.with_tmpdir { |_dir| nil }
+      expect(@log_output.readlines).to include(/Skipping cleanup of tmpdir 'C:\\temp\\abc' \[ID: skip_cleanup\]/)
+    end
+  end
+
   describe "#validate_extensions" do
     it "fails if the extension isn't in the list" do
       ext = File.extname('foo.bar')
