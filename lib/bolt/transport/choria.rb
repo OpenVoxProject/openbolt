@@ -175,40 +175,42 @@ module Bolt
       # @param callback [Proc] Called with :node_start and :node_result events
       # @return [Array<Bolt::Result>] Results for all targets (successes and failures)
       def batch_task_with(targets, task, target_mapping, options = {}, position = [], &callback)
-        # OpenBolt's apply helper tasks take the apply route whatever task-agent says.
-        return Apply::Run.new(self).run(targets, task, target_mapping, options, position, callback) if apply_helper?(task)
-
-        chosen_agent = targets.first.options['task-agent'] || 'bolt_tasks'
         result_opts = { action: 'task', name: task.name, position: position }
+        with_batch_results(targets, result_opts, callback) do |recorder|
+          # OpenBolt's apply helper tasks take the apply route whatever task-agent says.
+          next Apply::Run.new(self).run(targets, task, target_mapping, options, position, recorder) if apply_helper?(task)
 
-        # The results var here is the error results for incapable targets, to which we'll add in
-        # the successful results from the capable targets as we go.
-        capable, results = prepare_targets(targets, chosen_agent, result_opts, run_as: options[:run_as], &callback)
+          chosen_agent = targets.first.options['task-agent'] || 'bolt_tasks'
 
-        logger.debug { "Task #{task.name} routing: agent: #{chosen_agent}, #{capable.size} capable / #{targets.size - capable.size} incapable" }
+          # The results var here is the error results for incapable targets, to which we'll add in
+          # the successful results from the capable targets as we go.
+          capable, results = prepare_targets(targets, chosen_agent, result_opts, run_as: options[:run_as], &recorder)
 
-        unless capable.empty?
-          # batch_task gives every target the same arguments object, which is unwrapped once
-          unwrapped = {}.compare_by_identity
-          unwrapped_by_target = capable.to_h do |target|
-            arguments = target_mapping[target]
-            [target, unwrapped[arguments] ||= unwrap_sensitive_args(arguments)]
+          logger.debug { "Task #{task.name} routing: agent: #{chosen_agent}, #{capable.size} capable / #{targets.size - capable.size} incapable" }
+
+          unless capable.empty?
+            # batch_task gives every target the same arguments object, which is unwrapped once
+            unwrapped = {}.compare_by_identity
+            unwrapped_by_target = capable.to_h do |target|
+              arguments = target_mapping[target]
+              [target, unwrapped[arguments] ||= unwrap_sensitive_args(arguments)]
+            end
+
+            results += case chosen_agent
+                       when 'bolt_tasks'
+                         run_task_via_bolt_tasks(capable, task, unwrapped_by_target, result_opts, &recorder)
+                       when 'shell'
+                         run_task_via_shell(capable, task, unwrapped_by_target, result_opts, &recorder)
+                       else
+                         raise Bolt::Error.new(
+                           "Unsupported task-agent '#{chosen_agent}'",
+                           'bolt/choria-unsupported-agent'
+                         )
+                       end
           end
 
-          results += case chosen_agent
-                     when 'bolt_tasks'
-                       run_task_via_bolt_tasks(capable, task, unwrapped_by_target, result_opts, &callback)
-                     when 'shell'
-                       run_task_via_shell(capable, task, unwrapped_by_target, result_opts, &callback)
-                     else
-                       raise Bolt::Error.new(
-                         "Unsupported task-agent '#{chosen_agent}'",
-                         'bolt/choria-unsupported-agent'
-                       )
-                     end
+          results
         end
-
-        results
       end
 
       # Override batch_connected? to check all targets in one RPC call. Only

@@ -282,14 +282,20 @@ describe Bolt::Transport::Choria::Apply::Run do
       expect(warnings).to eq([unknown_warning(target2)])
     end
 
-    it 'leaves out every target the run went to when a status reply that is not a hash raises after the run has started' do
+    it 'leaves out every target the run went to when a status reply that is not a hash raises after the run has started, ' \
+       'and gives each target the error as its result' do
       stub_agents(target3, %w[rpcutil openbolt_apply])
       refused = make_rpc_result(sender: target3, statuscode: 1, statusmsg: 'The job directory is full')
       requests = stub_apply_job(target => { stdout: report }, target2 => { stdout: report }, target3 => { replies: { put: refused } })
       allow(mock_rpc_client).to receive(:status).and_return([make_rpc_result(sender: target, data: ['not a hash']), make_rpc_result(sender: target2)])
+      events = []
 
-      expect { transport.batch_task([target, target2, target3], task, arguments) }.to raise_error(TypeError)
+      results = transport.batch_task([target, target2, target3], task, arguments) { |event| events << event }
 
+      expect(results.map(&:target)).to contain_exactly(target, target2, target3)
+      expect(results.map { |result| result.error_hash.dig('details', 'class') }).to eq(%w[TypeError] * 3)
+      expect(events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target })
+        .to contain_exactly(target, target2, target3)
       expect(recipients(requests, :cleanup)).to eq([['node3.example.com']])
       expect(warnings).to include(unknown_warning(target), unknown_warning(target2))
     end

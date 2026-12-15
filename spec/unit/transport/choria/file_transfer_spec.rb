@@ -156,6 +156,18 @@ describe Bolt::Transport::Choria do
         .to contain_exactly([target2, 'bolt/choria-agent-not-available'], [target, 'bolt/choria-file-transfer-failed'])
     end
 
+    it 'gives each target the error itself, not a transfer failure, when the library raises an error that is not about the files on the controller' do
+      library.on_upload { |_source, _destination, _names| raise 'the library hit a bug' }
+      events = []
+
+      results = transport.batch_upload([target, target2], source, destination) { |event| events << event }
+
+      expect(results.map(&:target)).to contain_exactly(target, target2)
+      expect(results.map(&:error_hash)).to all(include('kind' => 'puppetlabs.tasks/exception-error', 'msg' => 'the library hit a bug'))
+      expect(results.map(&:action).uniq).to eq(['upload'])
+      expect(events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }).to contain_exactly(target, target2)
+    end
+
     it 'fails fast for a target without the agent and sends the library only the rest' do
       stub_agents(target2, %w[rpcutil shell])
 
@@ -294,10 +306,16 @@ describe Bolt::Transport::Choria do
       expect(events.last(2).map { |event| event[:result].target }).to contain_exactly(target, target2)
     end
 
-    it 'lets an error that is not about what the controller holds propagate instead of reporting it as a transfer failure' do
+    it 'gives each target the error itself, not a transfer failure, when the library raises an error that is not about the files on the controller' do
       library.on_download { |_source, _destination_dirs| raise 'the library hit a bug' }
+      events = []
 
-      expect { transport.batch_download([target, target2], '/var/log/app.log', workdir) }.to raise_error(RuntimeError, 'the library hit a bug')
+      results = transport.batch_download([target, target2], '/var/log/app.log', workdir) { |event| events << event }
+
+      expect(results.map(&:target)).to contain_exactly(target, target2)
+      expect(results.map(&:error_hash)).to all(include('kind' => 'puppetlabs.tasks/exception-error', 'msg' => 'the library hit a bug'))
+      expect(results.map(&:action).uniq).to eq(['download'])
+      expect(events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }).to contain_exactly(target, target2)
     end
   end
 

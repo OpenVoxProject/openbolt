@@ -158,6 +158,34 @@ describe Bolt::Transport::Choria do
       expect(error_results.first.error_hash['msg']).to match(/shell.*agent.*not available/)
     end
 
+    it 'gives every target the error and 1 node_result when the transport refuses an env var name' do
+      stub_agents([target, target2], %w[rpcutil shell])
+      expect(mock_rpc_client).not_to receive(:start)
+      events = []
+
+      options = { env_vars: { 'BAD;NAME' => '1' } }
+
+      results = transport.batch_command([target, target2], 'hostname', options, ['plan.pp', 7]) { |event| events << event }
+
+      expect(results.map(&:target)).to contain_exactly(target, target2)
+      expect(results.map(&:error_hash))
+        .to all(include('kind' => 'bolt/invalid-env-var-name', 'details' => { 'file' => 'plan.pp', 'line' => 7 }))
+      expect(results.map(&:action).uniq).to eq(['command'])
+      expect(events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }).to contain_exactly(target, target2)
+    end
+
+    it 'keeps the result of a target without the agent and gives the error to the other when the transport refuses an env var name' do
+      stub_agents(target, %w[rpcutil shell])
+      stub_agents(target2, %w[rpcutil])
+      events = []
+
+      results = transport.batch_command([target, target2], 'hostname', { env_vars: { 'BAD;NAME' => '1' } }) { |event| events << event }
+
+      expect(results.to_h { |result| [result.target, result.error_hash['kind']] })
+        .to eq(target => 'bolt/invalid-env-var-name', target2 => 'bolt/choria-agent-not-available')
+      expect(events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }).to contain_exactly(target, target2)
+    end
+
     it 'returns timeout error when command exceeds command-timeout' do
       stub_agents(target, %w[rpcutil shell])
       stub_shell_start
@@ -218,8 +246,10 @@ describe Bolt::Transport::Choria do
         expect(mock_rpc_client).not_to receive(:start)
 
         # The Windows target comes first, and only the POSIX command refuses the NUL character
-        expect { transport.batch_command([target2, target], 'hostname', { env_vars: { 'VALUE' => "a\0b" } }) }
-          .to raise_error(ArgumentError, 'NUL character')
+        results = transport.batch_command([target2, target], 'hostname', { env_vars: { 'VALUE' => "a\0b" } })
+
+        expect(results.map(&:target)).to contain_exactly(target, target2)
+        expect(results.map(&:error_hash)).to all(include('msg' => 'NUL character', 'details' => include('class' => 'ArgumentError')))
       end
     end
 
@@ -643,9 +673,9 @@ describe Bolt::Transport::Choria do
         expect(mock_rpc_client).not_to receive(:run)
         expect(mock_rpc_client).not_to receive(:start)
 
-        expect {
-          transport.batch_script([target], script_path, [], { env_vars: { 'MY-VAR' => '1' } }, [])
-        }.to raise_error(Bolt::Error, /Unsafe environment variable name 'MY-VAR'/)
+        result = transport.batch_script([target], script_path, [], { env_vars: { 'MY-VAR' => '1' } }, []).first
+
+        expect(result.error_hash).to include('kind' => 'bolt/invalid-env-var-name', 'msg' => /Unsafe environment variable name 'MY-VAR'/)
       end
     end
 
@@ -1005,8 +1035,10 @@ describe Bolt::Transport::Choria do
         [make_rpc_result(sender: target, data: { exitcode: 0 })]
       end
 
-      expect { transport.batch_task([target], task, { 'a;b' => 'value' }) }
-        .to raise_error(Bolt::Error, /Unsafe environment variable name 'PT_a;b' in task argument/)
+      result = transport.batch_task([target], task, { 'a;b' => 'value' }).first
+
+      expect(result.error_hash).to include('kind' => 'bolt/invalid-env-var-name',
+                                           'msg' => /Unsafe environment variable name 'PT_a;b' in task argument/)
       expect(commands.last).to eq('rm -rf /tmp/bolt-choria-test-uuid')
     end
 
@@ -1150,8 +1182,9 @@ describe Bolt::Transport::Choria do
       end
       expect(mock_rpc_client).not_to receive(:start)
       # The Windows target comes first, so its implementation is the first group
-      expect { transport.batch_task([target2, target], stdin_and_env_task, { 'a;b' => 'value' }) }
-        .to raise_error(Bolt::Error) { |error| expect(error.kind).to eq('bolt/invalid-env-var-name') }
+      results = transport.batch_task([target2, target], stdin_and_env_task, { 'a;b' => 'value' })
+
+      expect(results.map { |result| result.error_hash['kind'] }).to eq(['bolt/invalid-env-var-name'] * 2)
       expect(runs.last(2)).to contain_exactly(["Remove-Item -Recurse -Force -Path 'C:\\Windows\\Temp\\bolt-choria-test-uuid'",
                                                ['node2.example.com']],
                                               ['rm -rf /tmp/bolt-choria-test-uuid', ['node1.example.com']])

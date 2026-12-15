@@ -41,41 +41,41 @@ module Bolt
       # @return [Array<Bolt::Result>] Results for all targets
       def batch_command(targets, command, options = {}, position = [], &callback)
         result_opts = { action: 'command', name: command, position: position }
-        shell_targets, results = prepare_targets(targets, 'shell', result_opts, run_as: options[:run_as], &callback)
-        return results if shell_targets.empty?
+        with_batch_results(targets, result_opts, callback) do |recorder|
+          shell_targets, results = prepare_targets(targets, 'shell', result_opts, run_as: options[:run_as], &recorder)
+          next results if shell_targets.empty?
 
-        logger.debug { "Running command via shell agent on #{target_count(shell_targets)}" }
+          logger.debug { "Running command via shell agent on #{target_count(shell_targets)}" }
 
-        timeout = shell_targets.first.options['command-timeout']
-        env_vars = options[:env_vars]
-        # The agent's shell expands the command before /usr/bin/env sets the
-        # variables, so on POSIX a command with shell metacharacters runs in a
-        # shell of its own that sees them, like it does with the SSH
-        # transport. The characters are the ones Ruby's Process.spawn runs a
-        # command through a shell for, with the backtick as \x60. A command
-        # without any has nothing for a shell to expand, so it runs straight
-        # from /usr/bin/env and shell.kill still reaches it
-        needs_shell = command.match?(/[*?{}\[\]<>()~&|\\$;'\x60"\n#]/)
+          timeout = shell_targets.first.options['command-timeout']
+          env_vars = options[:env_vars]
+          # The agent's shell expands the command before /usr/bin/env sets the
+          # variables, so on POSIX a command with shell metacharacters runs in a
+          # shell of its own that sees them, like it does with the SSH
+          # transport. The characters are the ones Ruby's Process.spawn runs a
+          # command through a shell for, with the backtick as \x60. A command
+          # without any has nothing for a shell to expand, so it runs straight
+          # from /usr/bin/env and shell.kill still reaches it
+          needs_shell = command.match?(/[*?{}\[\]<>()~&|\\$;'\x60"\n#]/)
 
-        # Every platform's command is built before the first start. If a later
-        # platform's command raised after an earlier one had started, that
-        # command would run with nobody polling it.
-        commands = shell_targets.group_by { |target| windows_target?(target) }.values.map do |platform_targets|
-          first_target = platform_targets.first
-          platform_command = command
-          platform_command = "sh -c #{Shellwords.shellescape(command)}" if env_vars&.any? && needs_shell && !windows_target?(first_target)
-          [platform_targets, prepend_env_vars(first_target, platform_command, env_vars, 'run_command env_vars')]
+          # Every platform's command is built before the first start. If a later
+          # platform's command raised after an earlier one had started, that
+          # command would run with nobody polling it.
+          commands = shell_targets.group_by { |target| windows_target?(target) }.values.map do |platform_targets|
+            first_target = platform_targets.first
+            platform_command = command
+            platform_command = "sh -c #{Shellwords.shellescape(command)}" if env_vars&.any? && needs_shell && !windows_target?(first_target)
+            [platform_targets, prepend_env_vars(first_target, platform_command, env_vars, 'run_command env_vars')]
+          end
+
+          pending = {}
+          commands.each do |platform_targets, platform_command|
+            started, start_failures = shell_start(platform_targets, platform_command)
+            results += emit_results(start_failures, **result_opts, &recorder)
+            pending.merge!(started)
+          end
+          results + emit_results(wait_for_shell_results(pending, timeout), **result_opts, &recorder)
         end
-
-        pending = {}
-        commands.each do |platform_targets, platform_command|
-          started, start_failures = shell_start(platform_targets, platform_command)
-          results += emit_results(start_failures, **result_opts, &callback)
-          pending.merge!(started)
-        end
-        results += emit_results(wait_for_shell_results(pending, timeout), **result_opts, &callback)
-
-        results
       end
 
       # Run a script on targets via the shell agent. The targets of each
@@ -92,79 +92,81 @@ module Bolt
       # @return [Array<Bolt::Result>] Results for all targets
       def batch_script(targets, script, arguments, options = {}, position = [], &callback)
         result_opts = { action: 'script', name: script, position: position }
-        shell_targets, results = prepare_targets(targets, 'shell', result_opts, run_as: options[:run_as], &callback)
-        return results if shell_targets.empty?
+        with_batch_results(targets, result_opts, callback) do |recorder|
+          shell_targets, results = prepare_targets(targets, 'shell', result_opts, run_as: options[:run_as], &recorder)
+          next results if shell_targets.empty?
 
-        tmpdir_results = tmpdir_errors(shell_targets, result_opts, &callback)
-        return results + tmpdir_results if tmpdir_results.any?
+          tmpdir_results = tmpdir_errors(shell_targets, result_opts, &recorder)
+          next results + tmpdir_results if tmpdir_results.any?
 
-        logger.debug { "Running script via shell agent on #{target_count(shell_targets)}" }
+          logger.debug { "Running script via shell agent on #{target_count(shell_targets)}" }
 
-        arguments = unwrap_sensitive_args(arguments)
-        timeout = shell_targets.first.options['command-timeout']
-        interpreter = select_interpreter(script, shell_targets.first.options['interpreters']) if options[:script_interpreter]
+          arguments = unwrap_sensitive_args(arguments)
+          timeout = shell_targets.first.options['command-timeout']
+          interpreter = select_interpreter(script, shell_targets.first.options['interpreters']) if options[:script_interpreter]
 
-        # Every platform's paths and command are built before the first shell
-        # agent call, so a rejected env var name fails before the script
-        # reaches the nodes
-        platforms = shell_targets.group_by { |target| windows_target?(target) }.values.map do |platform_targets|
-          first_target = platform_targets.first
-          tmpdir = generate_tmpdir_path(first_target)
-          remote_path = join_path(first_target, tmpdir, File.basename(script))
-          cmd_parts = [executable_command(first_target, remote_path, interpreter)]
-          cmd_parts += arguments.map { |arg| escape_arg(first_target, arg) }
-          command = prepend_env_vars(first_target, cmd_parts.join(' '), options[:env_vars], 'run_script env_vars')
-          [platform_targets, tmpdir, remote_path, command]
-        end
-
-        script_content = File.binread(script)
-
-        begin
-          # Every platform is staged before the first start, like in
-          # run_task_via_shell. If a platform started before the next one was
-          # staged, its script would run during that staging, and the command
-          # timeout, which starts with the polling, would give it that much
-          # more time.
-          staged = platforms.map do |platform_targets, tmpdir, remote_path, command|
-            active_targets = platform_targets
+          # Every platform's paths and command are built before the first shell
+          # agent call, so a rejected env var name fails before the script
+          # reaches the nodes
+          platforms = shell_targets.group_by { |target| windows_target?(target) }.values.map do |platform_targets|
             first_target = platform_targets.first
-            run_file = run_file_path(first_target, tmpdir)
-
-            # Create a temp directory with restricted permissions
-            failures = shell_run(active_targets, make_tmpdir_command(first_target, tmpdir), description: "make tmpdir #{tmpdir}")
-            results += emit_results(failures, **result_opts, &callback)
-            active_targets -= failures.keys
-
-            # Upload the script file and make it executable
-            if active_targets.any?
-              active_targets, stage_results = stage_executable(active_targets, script_content, remote_path,
-                                                               result_opts, &callback)
-              results += stage_results
-            end
-
-            if active_targets.any?
-              active_targets, run_file_results = stage_run_file(active_targets, command, run_file, result_opts, &callback)
-              results += run_file_results
-            end
-
-            [active_targets, run_file]
+            tmpdir = generate_tmpdir_path(first_target)
+            remote_path = join_path(first_target, tmpdir, File.basename(script))
+            cmd_parts = [executable_command(first_target, remote_path, interpreter)]
+            cmd_parts += arguments.map { |arg| escape_arg(first_target, arg) }
+            command = prepend_env_vars(first_target, cmd_parts.join(' '), options[:env_vars], 'run_script env_vars')
+            [platform_targets, tmpdir, remote_path, command]
           end
 
-          # Execute the scripts asynchronously and poll every platform in one loop
-          pending = {}
-          staged.each do |active_targets, run_file|
-            next if active_targets.empty?
+          script_content = File.binread(script)
 
-            started, start_failures = shell_start(active_targets, run_file_command(active_targets.first, run_file))
-            results += emit_results(start_failures, **result_opts, &callback)
-            pending.merge!(started)
+          begin
+            # Every platform is staged before the first start, like in
+            # run_task_via_shell. If a platform started before the next one was
+            # staged, its script would run during that staging, and the command
+            # timeout, which starts with the polling, would give it that much
+            # more time.
+            staged = platforms.map do |platform_targets, tmpdir, remote_path, command|
+              active_targets = platform_targets
+              first_target = platform_targets.first
+              run_file = run_file_path(first_target, tmpdir)
+
+              # Create a temp directory with restricted permissions
+              failures = shell_run(active_targets, make_tmpdir_command(first_target, tmpdir), description: "make tmpdir #{tmpdir}")
+              results += emit_results(failures, **result_opts, &recorder)
+              active_targets -= failures.keys
+
+              # Upload the script file and make it executable
+              if active_targets.any?
+                active_targets, stage_results = stage_executable(active_targets, script_content, remote_path,
+                                                                 result_opts, &recorder)
+                results += stage_results
+              end
+
+              if active_targets.any?
+                active_targets, run_file_results = stage_run_file(active_targets, command, run_file, result_opts, &recorder)
+                results += run_file_results
+              end
+
+              [active_targets, run_file]
+            end
+
+            # Execute the scripts asynchronously and poll every platform in one loop
+            pending = {}
+            staged.each do |active_targets, run_file|
+              next if active_targets.empty?
+
+              started, start_failures = shell_start(active_targets, run_file_command(active_targets.first, run_file))
+              results += emit_results(start_failures, **result_opts, &recorder)
+              pending.merge!(started)
+            end
+            results += emit_results(wait_for_shell_results(pending, timeout), **result_opts, &recorder)
+          ensure
+            platforms.each { |platform_targets, tmpdir| cleanup_tmpdir(platform_targets, tmpdir) }
           end
-          results += emit_results(wait_for_shell_results(pending, timeout), **result_opts, &callback)
-        ensure
-          platforms.each { |platform_targets, tmpdir| cleanup_tmpdir(platform_targets, tmpdir) }
+
+          results
         end
-
-        results
       end
 
       # Error results for the targets when the tmpdir option of their batch,

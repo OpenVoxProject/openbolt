@@ -352,13 +352,13 @@ describe Bolt::Transport::Choria do
           expect(result.error_hash).to include(run_as_error(target, 'deploy'))
         end
 
-        it 'raises for invalid forced agent value' do
+        it 'reports an invalid forced agent value as the result of the target' do
           stub_agents(target, %w[rpcutil bolt_tasks shell invalid_agent])
           inventory.set_config(target, %w[choria task-agent], 'invalid_agent')
 
-          expect {
-            transport.batch_task([target], task, {})
-          }.to raise_error(Bolt::ValidationError, /task-agent must be/)
+          result = transport.batch_task([target], task, {}).first
+
+          expect(result.error_hash).to include('kind' => 'bolt/validation-error', 'msg' => /task-agent must be/)
         end
       end
     end

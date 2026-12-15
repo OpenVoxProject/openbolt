@@ -122,6 +122,35 @@ module Bolt
         end
       end
 
+      # Run the body of a batch method and return a result for each target.
+      # The body gets a callback that records each node_result before it
+      # passes the event on. When the body raises, each target without a
+      # result gets the error as its result and a node_result, like
+      # Base#with_events gives it for the other transports, and each target
+      # with a result keeps it.
+      #
+      # @param targets [Array<Bolt::Target>] The targets of the batch
+      # @param result_opts [Hash] The :action and :position of the results
+      # @param callback [Proc, nil] Called with :node_start and :node_result events
+      # @yield [Proc] The callback the body fires its events with
+      # @return [Array<Bolt::Result>] What the body returns, or a result for each target when it raises
+      def with_batch_results(targets, result_opts, callback)
+        results = {}
+        yield(proc do |event|
+          results[event[:result].target] = event[:result] if event[:type] == :node_result
+          callback&.call(event)
+        end)
+      rescue StandardError => e
+        logger.debug { "The #{result_opts[:action]} batch raised #{e.class}: #{e.message}" }
+        targets.map do |target|
+          next results[target] if results.key?(target)
+
+          result = Bolt::Result.from_exception(target, e, action: result_opts[:action], position: result_opts[:position])
+          callback&.call(type: :node_result, result: result)
+          result
+        end
+      end
+
       # Build an output hash from command/task output.
       def output(stdout:, stderr:, exitcode:)
         { stdout: stdout || '', stderr: stderr || '', exitcode: exitcode }
