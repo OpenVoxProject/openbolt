@@ -39,7 +39,7 @@ module Bolt
 
         # A target whose task the bolt_tasks agent cannot run as asked gets
         # its error before the first request too, and gets no request.
-        refusals = bolt_tasks_refusals(groups, task, targets.first.options['interpreters'])
+        refusals = bolt_tasks_refusals(groups, task, file_specs, arguments_by_target, targets.first.options['interpreters'])
         refused = refusals.transform_values { |refusal| error_output("#{refusal} #{SHELL_AGENT_HINT}", 'bolt/choria-unsupported-task') }
         results += emit_results(refused, **result_opts, &callback)
 
@@ -66,25 +66,68 @@ module Bolt
       end
 
       # The reason why the bolt_tasks agent cannot run the task as asked, for
-      # each target where it cannot.
+      # each target where it cannot. The file list limit comes from the
+      # download, which is the first request that contains the list. A task
+      # with extra files that takes its input on stdin or as PowerShell
+      # parameters must not be refused, although the agent sets _installdir
+      # only in the environment. A task that finds its files from its own
+      # path runs without it, and the tasks that use a task helper do that.
       #
       # @param groups [Hash{Hash => Array<Bolt::Target>}] Each implementation and the targets that selected it
       # @param task [Bolt::Task] Task being executed
+      # @param file_specs [Hash{Hash => String}] The file specs of each implementation, as JSON
+      # @param arguments_by_target [Hash{Bolt::Target => Hash}] Task parameter names to values for each target
       # @param interpreters [Hash, nil] The interpreters option of the batch
       # @return [Hash{Bolt::Target => String}] The reason for each target that the agent cannot run the task on
-      def bolt_tasks_refusals(groups, task, interpreters)
+      def bolt_tasks_refusals(groups, task, file_specs, arguments_by_target, interpreters)
+        files_limit = ddl_input_limit('bolt_tasks', 'download', :files)
+        input_limit = ddl_input_limit('bolt_tasks', 'run_no_wait', :input)
         groups.each_with_object({}) do |(implementation, impl_targets), refusals|
-          next unless select_interpreter(implementation['path'], interpreters)
-
-          # A task that gets its arguments as named PowerShell parameters
-          # starts without the entry on the shell agent's route and over WinRM
-          # too, so the entry is no reason to refuse it there.
-          refused_targets = impl_targets.reject do |target|
-            powershell_parameters?(target, implementation['path'], implementation['input_method'])
+          checked_targets = impl_targets
+          if select_interpreter(implementation['path'], interpreters)
+            # A task that gets its arguments as named PowerShell parameters
+            # starts without the entry on the shell agent's route and over WinRM
+            # too, so the entry is no reason to refuse it there.
+            checked_targets, refused_targets = impl_targets.partition do |target|
+              powershell_parameters?(target, implementation['path'], implementation['input_method'])
+            end
+            refusal = "The interpreters option has an entry for #{File.extname(implementation['path'])} files, " \
+                      "which the bolt_tasks agent cannot apply to task #{task.name}."
+            refused_targets.each { |target| refusals[target] = refusal }
           end
-          refusal = "The interpreters option has an entry for #{File.extname(implementation['path'])} files, " \
-                    "which the bolt_tasks agent cannot apply to task #{task.name}."
-          refused_targets.each { |target| refusals[target] = refusal }
+
+          file_list = file_specs[implementation]
+          if file_list.size > files_limit
+            refusal = "The file list of task #{task.name} is #{file_list.size} characters long as JSON, " \
+                      "and the bolt_tasks agent accepts #{files_limit}."
+            checked_targets.each { |target| refusals[target] = refusal }
+            next
+          end
+
+          checked_targets.group_by { |target| arguments_by_target[target] }.each do |arguments, arguments_targets|
+            input = arguments.to_json
+            refusal = if input.size > input_limit
+                        "The arguments of task #{task.name} are #{input.size} characters long as JSON, " \
+                          "and the bolt_tasks agent accepts #{input_limit}."
+                      elsif implementation['input_method'] == 'environment'
+                        # The agent puts value.to_s into the environment, and the
+                        # other transports put a value that is not a String there as JSON.
+                        # A nil value passes. The agent gives it an empty string,
+                        # which a shell task reads as a parameter that was not given.
+                        unlike_json = arguments.filter_map do |name, value|
+                          next if value.nil? || value.is_a?(String) || JSON.parse(value.to_s) == value
+
+                          name
+                        rescue JSON::ParserError
+                          name
+                        end
+                        if unlike_json.any?
+                          "Task #{task.name} takes its input from the environment only, where the bolt_tasks agent does " \
+                            "not pass these parameters as JSON: #{unlike_json.join(', ')}."
+                        end
+                      end
+            arguments_targets.each { |target| refusals[target] = refusal } if refusal
+          end
         end
       end
 

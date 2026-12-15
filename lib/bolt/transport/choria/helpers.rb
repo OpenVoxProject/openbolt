@@ -181,6 +181,19 @@ module Bolt
         exitcode
       end
 
+      # The longest value that an agent's DDL accepts for an input of an action.
+      # A maxlength of 0 in a DDL means no limit, like for the client
+      # library's own check.
+      #
+      # @param agent [String] Agent name, like 'shell'
+      # @param action [String] Action name, like 'start'
+      # @param input [Symbol] Input name, like :command
+      # @return [Numeric] The maxlength of the input, or Float::INFINITY when the DDL sets no limit
+      def ddl_input_limit(agent, action, input)
+        limit = MCollective::DDL.new(agent).action_interface(action)[:input][input][:maxlength]
+        limit.zero? ? Float::INFINITY : limit
+      end
+
       # Validate that a file name does not contain path traversal sequences
       # or absolute paths. Checks both POSIX and Windows conventions.
       # Raises Bolt::Error on violations.

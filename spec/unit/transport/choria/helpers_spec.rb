@@ -144,6 +144,15 @@ describe 'Bolt::Transport::Choria helpers' do
     end
   end
 
+  describe '#ddl_input_limit' do
+    it 'returns Float::INFINITY for an input whose DDL maxlength is 0, which the client library treats as no limit' do
+      ddl = instance_double(MCollective::DDL::AgentDDL, action_interface: { input: { command: { maxlength: 0 } } })
+      allow(MCollective::DDL).to receive(:new).with('shell').and_return(ddl)
+
+      expect(transport.ddl_input_limit('shell', 'start', :command)).to eq(Float::INFINITY)
+    end
+  end
+
   describe '#validate_env_key!' do
     it 'allows valid POSIX environment variable names' do
       expect { transport.validate_env_key!('MY_VAR_123', 'test') }.not_to raise_error

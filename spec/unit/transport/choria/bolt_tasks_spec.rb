@@ -283,6 +283,97 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
 
       transport.batch_task([target], task, {})
     end
+
+    context 'with input that the agent cannot take' do
+      def stub_task_file(path)
+        allow(Digest::SHA256).to receive(:file).with(path).and_return(instance_double(Digest::SHA256, hexdigest: 'abc123'))
+        allow(File).to receive(:size).with(path).and_return(8)
+      end
+
+      it 'gives the targets of an implementation whose file list is longer than the agent accepts the error, and runs the others' do
+        long_name = "mymod/files/#{'a' * 2000}"
+        long_task = Bolt::Task.new(
+          'mymod::crosstask',
+          { 'input_method' => 'both', 'implementations' => [
+            { 'name' => 'crosstask.sh', 'requirements' => ['shell'] },
+            { 'name' => 'crosstask.ps1', 'requirements' => ['powershell'], 'files' => [long_name] }
+          ] },
+          cross_platform_task.files + [{ 'name' => long_name, 'path' => '/path/to/long' }]
+        )
+        stub_task_file('/path/to/long')
+        requests = stub_bolt_tasks_job
+
+        results = transport.batch_task([target, target2], long_task, {})
+
+        # 166 characters for the file spec of crosstask.ps1, 154 plus twice the 2000 of the name for the long file, and 3 for the array
+        expect(results.find { |result| result.target == target2 }.error_hash).to include(
+          'kind' => 'bolt/choria-unsupported-task',
+          'msg' => "The file list of task mymod::crosstask is 4323 characters long as JSON, and the bolt_tasks agent accepts 4000. #{hint}"
+        )
+        expect(requests.map { |request| request[:identities] }.uniq).to eq([['node1.example.com']])
+        expect(results.find { |result| result.target == target }.ok?).to be true
+      end
+
+      it 'gives the targets whose arguments are longer as JSON than the agent accepts the error, and runs the targets with other arguments' do
+        requests = stub_bolt_tasks_job
+
+        results = transport.batch_task_with([target, target2], task, target => { 'data' => 'x' * 102_390 }, target2 => { 'data' => 'small' })
+
+        expect(results.find { |result| result.target == target }.error_hash).to include(
+          'kind' => 'bolt/choria-unsupported-task',
+          'msg' => "The arguments of task mymod::mytask are 102401 characters long as JSON, and the bolt_tasks agent accepts 102400. #{hint}"
+        )
+        expect(requests.map { |request| request[:identities] }.uniq).to eq([['node2.example.com']])
+        expect(results.find { |result| result.target == target2 }.ok?).to be true
+      end
+
+      it 'runs a task that takes its input on stdin only and has extra files, like the tasks that use a task helper' do
+        stdin_task = Bolt::Task.new(task_name, { 'input_method' => 'stdin', 'files' => ['mymod/files/helper.sh'] },
+                                    task.files + [{ 'name' => 'mymod/files/helper.sh', 'path' => '/path/to/helper.sh' }])
+        stub_task_file('/path/to/helper.sh')
+        requests = stub_bolt_tasks_job
+
+        result = transport.batch_task([target], stdin_task, {}).first
+
+        expect(result.value).to eq('result' => 'ok')
+        expect(requests.find { |request| request[:action] == :run_no_wait }).to include(input_method: 'stdin')
+      end
+
+      it 'gives the targets with arguments that the agent does not pass as JSON the error when the task takes its input from ' \
+         'the environment only, names those arguments, and runs the targets with other arguments' do
+        environment_task = Bolt::Task.new(task_name, { 'input_method' => 'environment' }, task.files)
+        requests = stub_bolt_tasks_job
+        arguments = { 'name' => 'web', 'ports' => [80, 443], 'tags' => { 'role' => 'web' }, 'owner' => nil, 'mirrors' => ['a', nil] }
+
+        results = transport.batch_task_with([target, target2], environment_task, target => arguments, target2 => { 'name' => 'db' })
+
+        expect(results.find { |result| result.target == target }.error_hash).to include(
+          'kind' => 'bolt/choria-unsupported-task',
+          'msg' => 'Task mymod::mytask takes its input from the environment only, where the bolt_tasks agent does not pass these ' \
+                   "parameters as JSON: tags, mirrors. #{hint}"
+        )
+        expect(requests.map { |request| request[:identities] }.uniq).to eq([['node2.example.com']])
+        expect(results.find { |result| result.target == target2 }.ok?).to be true
+      end
+
+      it 'sends a task that takes its input from the environment only with an undef argument to the agent' do
+        environment_task = Bolt::Task.new(task_name, { 'input_method' => 'environment' }, task.files)
+        requests = stub_bolt_tasks_job
+
+        result = transport.batch_task([target], environment_task, { 'owner' => nil }).first
+
+        expect(result.value).to eq('result' => 'ok')
+        expect(requests.find { |request| request[:action] == :run_no_wait }).to include(input_method: 'environment')
+      end
+
+      it 'runs a task that takes its input from the environment and stdin with a hash, an array, and undef in its arguments' do
+        stub_bolt_tasks_job
+
+        result = transport.batch_task([target], task, { 'ports' => [80], 'tags' => { 'role' => 'web' }, 'owner' => nil }).first
+
+        expect(result.value).to eq('result' => 'ok')
+      end
+    end
   end
 
   describe '#download_and_start_task' do

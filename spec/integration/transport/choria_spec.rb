@@ -497,6 +497,27 @@ describe Bolt::Transport::Choria do
         'msg' => "The interpreters option has an entry for .sh files, which the bolt_tasks agent cannot apply to task sample::echo. #{hint}"
       )
     end
+
+    it 'fails a task whose arguments are longer as JSON than the agent accepts' do
+      result = runner.batch_task([target], pal.get_task('sample::echo'), { 'message' => 'x' * 102_400 }).first
+
+      expect(result.error_hash).to include(
+        'kind' => 'bolt/choria-unsupported-task',
+        'msg' => "The arguments of task sample::echo are 102414 characters long as JSON, and the bolt_tasks agent accepts 102400. #{hint}"
+      )
+    end
+
+    it 'fails a task that takes its input from the environment only and has a hash argument, which the agent does not pass as JSON' do
+      with_task_containing('tasks_test', "#!/bin/sh\nprintenv PT_tags", 'environment', '.sh') do |task|
+        result = runner.batch_task([target], task, { 'tags' => { 'role' => 'web' } }).first
+
+        expect(result.error_hash).to include(
+          'kind' => 'bolt/choria-unsupported-task',
+          'msg' => 'Task tasks_test takes its input from the environment only, where the bolt_tasks agent does not pass these ' \
+                   "parameters as JSON: tags. #{hint}"
+        )
+      end
+    end
   end
 
   context 'with the openbolt_apply agent' do
