@@ -160,7 +160,7 @@ module Bolt
         # under :responded here, since the call accepts aborted replies, so it
         # moves to the errors too, instead of letting run_no_wait fail with a
         # confusing "task not available" error.
-        dl_errors = response[:errors]
+        dl_errors = with_server_hint(response[:errors], environment)
         response[:aborted].each do |target, statusmsg|
           dl_errors[target] = error_output(
             "bolt_tasks.download on #{target.safe_name} failed to download task files: #{statusmsg}",
@@ -206,7 +206,7 @@ module Bolt
         # failure does, so it is moved to the errors the same way. Otherwise
         # the target would be polled for a task that never ran, or its reply
         # without a task_id would stand in for the whole group.
-        start_errors = response[:errors]
+        start_errors = with_server_hint(response[:errors], targets.first.options['puppet-environment'])
         response[:aborted].each do |target, statusmsg|
           start_errors[target] = error_output(
             "bolt_tasks.run_no_wait on #{target.safe_name} failed to start the task: #{statusmsg}",
@@ -233,6 +233,27 @@ module Bolt
         [started.transform_values { task_id }, failed_results]
       end
 
+      # Add what the bolt_tasks agent needs from the OpenVox server to each
+      # RPC error of a download or a run_no_wait. The agent's download raises
+      # when the server cannot serve a file, and its run_no_wait raises when
+      # the downloaded files differ from the task's, and both reach the
+      # client as an RPC error. The agent answers with an RPC error for other
+      # causes too, like a task that it could not spawn, so the sentence is a
+      # condition that stays true for every one of them.
+      #
+      # @param errors [Hash{Bolt::Target => Hash}] The error output hashes that rpc_request returned
+      # @param environment [String] The Puppet environment the agent downloads the task from
+      # @return [Hash{Bolt::Target => Hash}] New error output hashes, with the sentence on each RPC error
+      def with_server_hint(errors, environment)
+        errors.transform_values do |error|
+          next error unless error[:error_kind] == 'bolt/choria-rpc-error'
+
+          error.merge(error: "#{error[:error]}. If the task is missing from the '#{environment}' environment on the OpenVox server, or " \
+                             "its files differ there, add or update it there, since the bolt_tasks agent downloads a task from the " \
+                             "server. #{SHELL_AGENT_HINT}")
+        end
+      end
+
       # Poll bolt_tasks.task_status until all targets complete or timeout.
       #
       # @param task_ids [Hash{Bolt::Target => String}] The task ID of each target that started
@@ -245,7 +266,8 @@ module Bolt
         end
 
         remaining_errors = poll_result[:remaining].each_key.with_object({}) do |target, errors|
-          errors[target] = error_output("Task #{task.name} timed out after #{timeout} seconds on #{target.safe_name}",
+          errors[target] = error_output("Task #{task.name} timed out after #{timeout} seconds on #{target.safe_name}. " \
+                                        'The bolt_tasks agent cannot stop a task, so it may still be running.',
                                         'bolt/choria-task-timeout')
         end
 

@@ -482,7 +482,12 @@ describe Bolt::Transport::Choria do
 
         expect(result.error_hash).to include(
           'kind' => 'bolt/choria-rpc-error',
-          'msg' => %r{\Abolt_tasks\.download on choria://choria_node1 returned RPC error: Could not download task file: .*404.*\(code 5\)\z}m
+          'msg' => %r{\Abolt_tasks\.download on choria://choria_node1 returned RPC error: Could not download task file: .*404.*\(code 5\)\. }m
+        )
+        expect(result.error_hash['msg']).to end_with(
+          "If the task is missing from the 'production' environment on the OpenVox server, or its files differ there, add or " \
+          'update it there, since the bolt_tasks agent downloads a task from the server. Set task-agent to shell, or pass ' \
+          '--choria-task-agent shell, to run the task through the shell agent.'
         )
       end
     end

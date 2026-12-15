@@ -512,12 +512,42 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
         expect(result.error_hash['msg']).to match(/failed to download task files: Could not download task files from puppet server/)
       end
 
-      it 'returns error when download returns no response' do
+      it 'returns error without the sentence about the OpenVox server when download returns no response' do
         allow(mock_rpc_client).to receive(:download).and_return([])
 
         result = transport.batch_task([target], task, {}).first
         expect(result.ok?).to be false
-        expect(result.error_hash['msg']).to match(/No response from .+ for bolt_tasks\.download/)
+        expect(result.error_hash['msg']).to eq('No response from choria://node1.example.com for bolt_tasks.download')
+      end
+
+      context 'with an error that the agent raised' do
+        let(:server_hint) do
+          "If the task is missing from the 'staging' environment on the OpenVox server, or its files differ there, add or update " \
+            "it there, since the bolt_tasks agent downloads a task from the server. #{hint}"
+        end
+
+        before(:each) { inventory.set_config(target, %w[choria puppet-environment], 'staging') }
+
+        it 'says on a failed download that the task has to be on the OpenVox server with the same files' do
+          failed_dl = make_rpc_result(sender: target, statuscode: 5, statusmsg: 'Could not download task file: RuntimeError: 404')
+          allow(mock_rpc_client).to receive(:download).and_return([failed_dl])
+
+          expect(transport.batch_task([target], task, {}).first.error_hash).to include(
+            'kind' => 'bolt/choria-rpc-error',
+            'msg' => 'bolt_tasks.download on choria://node1.example.com returned RPC error: Could not download task file: ' \
+                     "RuntimeError: 404 (code 5). #{server_hint}"
+          )
+        end
+
+        it 'says on a run_no_wait error that the task has to be on the OpenVox server with the same files' do
+          mismatch = 'Task mymod::mytask is not available or does not match the specification, please download it'
+          allow(mock_rpc_client).to receive(:run_no_wait).and_return([make_rpc_result(sender: target, statuscode: 5, statusmsg: mismatch)])
+
+          expect(transport.batch_task([target], task, {}).first.error_hash).to include(
+            'kind' => 'bolt/choria-rpc-error',
+            'msg' => "bolt_tasks.run_no_wait on choria://node1.example.com returned RPC error: #{mismatch} (code 5). #{server_hint}"
+          )
+        end
       end
 
       it 'returns error when run_no_wait returns no response' do
@@ -856,7 +886,7 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
         expect(results.map(&:value)).to eq([{ 'result' => 'ok' }] * 2)
       end
 
-      it 'times out the targets of every task id after 1 task-timeout' do
+      it 'times out the targets of every task id after 1 task-timeout, and says that the tasks may still be running' do
         [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria task-timeout], 3) }
         now = 0
         allow(Process).to receive(:clock_gettime).and_call_original
@@ -871,11 +901,12 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
         results = transport.batch_task([target, target2], cross_platform_task, {})
 
         expect(polled).to eq([[1, 'task-1'], [1, 'task-2'], [2, 'task-1'], [2, 'task-2'], [3, 'task-1'], [3, 'task-2']])
+        may_still_run = 'The bolt_tasks agent cannot stop a task, so it may still be running.'
         expect(results.map(&:error_hash))
           .to match([include('kind' => 'bolt/choria-task-timeout',
-                             'msg' => 'Task mymod::crosstask timed out after 3 seconds on choria://node1.example.com'),
+                             'msg' => "Task mymod::crosstask timed out after 3 seconds on choria://node1.example.com. #{may_still_run}"),
                      include('kind' => 'bolt/choria-task-timeout',
-                             'msg' => 'Task mymod::crosstask timed out after 3 seconds on choria://node2.example.com')])
+                             'msg' => "Task mymod::crosstask timed out after 3 seconds on choria://node2.example.com. #{may_still_run}")])
       end
     end
   end
