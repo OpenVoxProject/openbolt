@@ -233,6 +233,16 @@ module Bolt
         "powershell.exe -NoProfile -NonInteractive -EncodedCommand #{Base64.strict_encode64(script.encode('UTF-16LE'))}"
       end
 
+      # The command as the shell agent's run and start actions get it, which
+      # on a Windows target is the powershell.exe call that contains it.
+      #
+      # @param target [Bolt::Target] Used for platform detection
+      # @param command [String] The command in the syntax of the target's platform
+      # @return [String] The text of the action's command input
+      def shell_agent_command(target, command)
+        windows_target?(target) ? powershell_cmd(command) : command
+      end
+
       # Escape single quotes for use inside PowerShell single-quoted strings.
       #
       # @param str [String] String to escape

@@ -887,6 +887,39 @@ describe Bolt::Transport::Choria do
         expect(results.to_h { |result| [result.target, result.error_hash['kind']] })
           .to eq(target => 'puppetlabs.tasks/task_file_error', target2 => 'bolt/choria-no-response')
       end
+
+      it 'removes a generated tmpdir also from a target that did not answer the mkdir' do
+        runs = []
+        allow(mock_rpc_client).to receive(:run) do |args|
+          identities = mock_rpc_client.options[:filter]['identity'].dup
+          runs << [args[:command], identities]
+          answering = args[:command].start_with?('mkdir') ? identities - ['node2.example.com'] : identities
+          answering.map { |identity| make_shell_run_result(identity) }
+        end
+        stub_shell_start({ target => { handle: 'h1' } })
+        stub_shell_list({ target => { handle: 'h1' } })
+        stub_shell_status({ target => { handle: 'h1', stdout: 'hello' } })
+
+        results = transport.batch_script([target, target2], script_path, [], {})
+
+        expect(results.find { |result| result.target == target2 }.error_hash)
+          .to include('kind' => 'bolt/choria-no-response',
+                      'msg' => 'No response from choria://node2.example.com for make tmpdir /tmp/bolt-choria-test-uuid')
+        expect(runs.last).to eq(['rm -rf /tmp/bolt-choria-test-uuid', %w[node1.example.com node2.example.com]])
+      end
+
+      it 'removes the tmpdir when the upload of the script is interrupted' do
+        commands = []
+        allow(mock_rpc_client).to receive(:run) do |args|
+          commands << args[:command]
+          raise Interrupt if args[:command].include?('base64 -d')
+
+          [make_shell_run_result(target)]
+        end
+
+        expect { transport.batch_script([target], script_path, [], {}) }.to raise_error(Interrupt)
+        expect(commands.last).to eq('rm -rf /tmp/bolt-choria-test-uuid')
+      end
     end
 
     context 'on a Windows target' do
@@ -1231,6 +1264,25 @@ describe Bolt::Transport::Choria do
       expect(failed.error_hash['kind']).to eq('puppetlabs.tasks/task_file_error')
       expect(failed.error_hash['msg']).to eq('Could not copy file to /tmp/bolt-choria-test-uuid/bolt_run.sh: disk full')
       expect(started).to eq(['node1.example.com'])
+    end
+
+    it 'removes a generated tmpdir also from a target that did not answer the mkdir' do
+      stub_agents([target, target2], %w[rpcutil shell])
+      inventory.set_config(target2, %w[choria task-agent], 'shell')
+      runs = []
+      allow(mock_rpc_client).to receive(:run) do |args|
+        identities = mock_rpc_client.options[:filter]['identity'].dup
+        runs << [args[:command], identities]
+        answering = args[:command].start_with?('mkdir') ? identities - ['node2.example.com'] : identities
+        answering.map { |identity| make_shell_run_result(identity) }
+      end
+
+      results = transport.batch_task([target, target2], task, {})
+
+      expect(results.find { |result| result.target == target2 }.error_hash)
+        .to include('kind' => 'bolt/choria-no-response',
+                    'msg' => 'No response from choria://node2.example.com for make tmpdir /tmp/bolt-choria-test-uuid')
+      expect(runs.last).to eq(['rm -rf /tmp/bolt-choria-test-uuid', %w[node1.example.com node2.example.com]])
     end
 
     it 'stages the task and starts it once for targets with different arguments, each with its own run file' do
