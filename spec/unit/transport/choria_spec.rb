@@ -236,6 +236,37 @@ describe Bolt::Transport::Choria do
     end
   end
 
+  describe 'with a Choria client config that cannot be loaded' do
+    let(:config_error) do
+      { 'kind' => 'bolt/choria-config-not-found', 'msg' => 'Choria config file not found or not readable: /missing/client.conf' }
+    end
+
+    before(:each) do
+      inventory.set_config(target, %w[choria config-file], '/missing/client.conf')
+      inventory.set_config(target2, %w[choria config-file], '/missing/client.conf')
+    end
+
+    it 'gives every target of a command the config error as its result and a node_result' do
+      events = []
+
+      results = transport.batch_command([target, target2], 'hostname', {}) { |event| events << event }
+
+      expect(results.map(&:target)).to contain_exactly(target, target2)
+      expect(results.map(&:error_hash)).to all(include(config_error))
+      expect(events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }).to contain_exactly(target, target2)
+    end
+
+    it 'returns the config error of every target from Bolt::Executor#run_command instead of raising it' do
+      executor = Bolt::Executor.new
+      executor.transports['choria'] = Concurrent::Delay.new { transport }
+
+      results = executor.run_command([target, target2], 'hostname')
+
+      expect(results.map(&:target)).to contain_exactly(target, target2)
+      expect(results.map(&:error_hash)).to all(include(config_error))
+    end
+  end
+
   describe '#batch_task' do
     include_context 'choria task file stubs'
 

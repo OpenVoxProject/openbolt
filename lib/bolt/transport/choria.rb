@@ -127,8 +127,17 @@ module Bolt
       # @return [Array<Array<Bolt::Target>>] Targets grouped by collective and batch options
       def batches(targets)
         # Populates @default_collective from the Choria config so targets
-        # without an explicit collective are grouped correctly.
-        configure_client(targets.first)
+        # without an explicit collective are grouped correctly. The executor
+        # asks for the batches outside its rescue, so a config error raised
+        # here would leave the plan function. All targets go into 1 batch
+        # instead, whose batch method raises the error again when it
+        # configures the client, and each target gets the error as its result.
+        begin
+          configure_client(targets.first)
+        rescue Bolt::Error => e
+          logger.debug { "Putting every target into 1 batch, since the Choria client config failed: #{e.message}" }
+          return [targets]
+        end
         # Every option is part of the key, so that a value a batch method reads
         # from a batch's first target is the value of every target of the
         # batch. The exceptions are host and run-as, which are read for each
