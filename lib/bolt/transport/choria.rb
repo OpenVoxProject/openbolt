@@ -222,7 +222,7 @@ module Bolt
 
             results += case chosen_agent
                        when 'bolt_tasks'
-                         run_task_via_bolt_tasks(capable, task, unwrapped_by_target, result_opts, &recorder)
+                         run_task_via_bolt_tasks(capable, task, unwrapped_by_target, result_opts, run_as: options[:run_as], &recorder)
                        when 'shell'
                          run_task_via_shell(capable, task, unwrapped_by_target, result_opts, run_as: options[:run_as], &recorder)
                        else

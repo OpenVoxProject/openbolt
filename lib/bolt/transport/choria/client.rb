@@ -240,9 +240,9 @@ module Bolt
       # incapable targets. A target without a host is refused before the
       # discovery, since the client raises for a nil identity and that fails
       # the request for every target. A POSIX target with a run-as user other
-      # than root is refused as well when its operation goes through an agent
-      # other than the shell agent, since those run everything as the Choria
-      # server's user.
+      # than root is refused as well when its operation goes through the
+      # file_transfer or the openbolt_apply agent, since those run everything
+      # as the Choria server's user.
       #
       # @param targets [Array<Bolt::Target>] Targets to prepare
       # @param agent_name [String] Required agent name (e.g. 'shell', 'bolt_tasks')
@@ -284,7 +284,7 @@ module Bolt
 
         run_as_errors = capable.each_with_object({}) do |target, errors|
           user = run_as || target.options['run-as']
-          next if user.nil? || user == 'root' || windows_target?(target) || agent_name == 'shell'
+          next if user.nil? || user == 'root' || windows_target?(target) || %w[shell bolt_tasks].include?(agent_name)
 
           errors[target] = error_output("Cannot run as user '#{user}' on #{target.safe_name} through the '#{agent_name}' agent, " \
                                         "which runs everything as the Choria server's user.",

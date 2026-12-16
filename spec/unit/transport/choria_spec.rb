@@ -359,16 +359,6 @@ describe Bolt::Transport::Choria do
           expect(result.error_hash['msg']).to match(/bolt_tasks.*not available/)
         end
 
-        it 'refuses a run_as user other than root with the escalate error and sends bolt_tasks nothing' do
-          stub_agents(target, %w[rpcutil bolt_tasks])
-          expect(mock_rpc_client).not_to receive(:download)
-          expect(mock_rpc_client).not_to receive(:run_no_wait)
-
-          result = transport.batch_task([target], task, {}, { run_as: 'deploy' }).first
-
-          expect(result.error_hash).to include(run_as_error(target, 'deploy', 'bolt_tasks'))
-        end
-
         it 'starts a .ps1 task without an input method with the powershell input method on a Windows target' do
           stub_agents(target, %w[rpcutil bolt_tasks], os_family: 'windows')
           allow(Digest::SHA256).to receive(:file).with('/path/to/pstask.ps1').and_return(instance_double(Digest::SHA256, hexdigest: 'abc123'))

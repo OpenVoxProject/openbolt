@@ -14,9 +14,10 @@ module Bolt
       # @param task [Bolt::Task] Task to execute
       # @param arguments_by_target [Hash{Bolt::Target => Hash}] Task parameter names to values for each target
       # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
+      # @param run_as [String, nil] The user the call names
       # @param callback [Proc] Called with :node_start and :node_result events
       # @return [Array<Bolt::Result>] Results for all targets
-      def run_task_via_bolt_tasks(targets, task, arguments_by_target, result_opts, &callback)
+      def run_task_via_bolt_tasks(targets, task, arguments_by_target, result_opts, run_as:, &callback)
         logger.debug { "Running task #{task.name} via bolt_tasks agent on #{target_count(targets)}" }
         groups, results = group_by_implementation(targets, task, result_opts, &callback)
 
@@ -24,6 +25,12 @@ module Bolt
           Bolt::Logger.warn_once('choria_bolt_tasks_options',
                                  'The tmpdir and cleanup options have no effect on a task that runs through the bolt_tasks ' \
                                  "agent. #{SHELL_AGENT_HINT}")
+        end
+        if targets.any? { |target| run_as_user(target, run_as) } &&
+           (targets.first.options['run-as-command'] || targets.first.options['sudo-executable'])
+          Bolt::Logger.warn_once('choria_bolt_tasks_run_as_options',
+                                 'The run-as-command and sudo-executable options have no effect on a task that runs through the ' \
+                                 "bolt_tasks agent, which switches to the run-as user itself. #{SHELL_AGENT_HINT}")
         end
 
         # The file list of every implementation is built before the first
@@ -39,21 +46,21 @@ module Bolt
 
         # A target whose task the bolt_tasks agent cannot run as asked gets
         # its error before the first request too, and gets no request.
-        refusals = bolt_tasks_refusals(groups, task, file_specs, arguments_by_target, targets.first.options['interpreters'])
+        refusals = bolt_tasks_refusals(groups, task, file_specs, arguments_by_target, targets.first.options['interpreters'], run_as)
         refused = refusals.transform_values { |refusal| error_output("#{refusal} #{SHELL_AGENT_HINT}", 'bolt/choria-unsupported-task') }
         results += emit_results(refused, **result_opts, &callback)
 
         # Start all implementation groups. Each implementation gets one
         # download and one run_no_wait for each group of targets with equal
-        # arguments. Tasks begin executing on nodes as soon as run_no_wait
-        # returns.
+        # arguments that run as the same user. Tasks begin executing on nodes
+        # as soon as run_no_wait returns.
         task_ids = {}
         groups.each do |implementation, impl_targets|
           runnable = impl_targets - refused.keys
           next if runnable.empty?
 
           started_ids, start_results = download_and_start_task(runnable, task, implementation, file_specs[implementation],
-                                                               arguments_by_target, result_opts, &callback)
+                                                               arguments_by_target, result_opts, run_as: run_as, &callback)
           results += start_results
           task_ids.merge!(started_ids)
         end
@@ -78,11 +85,13 @@ module Bolt
       # @param file_specs [Hash{Hash => String}] The file specs of each implementation, as JSON
       # @param arguments_by_target [Hash{Bolt::Target => Hash}] Task parameter names to values for each target
       # @param interpreters [Hash, nil] The interpreters option of the batch
+      # @param run_as [String, nil] The user the call names
       # @return [Hash{Bolt::Target => String}] The reason for each target that the agent cannot run the task on
-      def bolt_tasks_refusals(groups, task, file_specs, arguments_by_target, interpreters)
+      def bolt_tasks_refusals(groups, task, file_specs, arguments_by_target, interpreters, run_as)
         files_limit = ddl_input_limit('bolt_tasks', 'download', :files)
         input_limit = ddl_input_limit('bolt_tasks', 'run_no_wait', :input)
-        groups.each_with_object({}) do |(implementation, impl_targets), refusals|
+        run_as_limit = ddl_input_limit('bolt_tasks', 'run_no_wait', :run_as)
+        refusals = groups.each_with_object({}) do |(implementation, impl_targets), found|
           checked_targets = impl_targets
           if select_interpreter(implementation['path'], interpreters)
             # A task that gets its arguments as named PowerShell parameters
@@ -93,14 +102,14 @@ module Bolt
             end
             refusal = "The interpreters option has an entry for #{File.extname(implementation['path'])} files, " \
                       "which the bolt_tasks agent cannot apply to task #{task.name}."
-            refused_targets.each { |target| refusals[target] = refusal }
+            refused_targets.each { |target| found[target] = refusal }
           end
 
           file_list = file_specs[implementation]
           if file_list.size > files_limit
             refusal = "The file list of task #{task.name} is #{file_list.size} characters long as JSON, " \
                       "and the bolt_tasks agent accepts #{files_limit}."
-            checked_targets.each { |target| refusals[target] = refusal }
+            checked_targets.each { |target| found[target] = refusal }
             next
           end
 
@@ -126,14 +135,22 @@ module Bolt
                             "not pass these parameters as JSON: #{unlike_json.join(', ')}."
                         end
                       end
-            arguments_targets.each { |target| refusals[target] = refusal } if refusal
+            arguments_targets.each { |target| found[target] = refusal } if refusal
           end
         end
+        groups.values.flatten.each do |target|
+          user = run_as_user(target, run_as)
+          next unless user && user.size > run_as_limit
+
+          refusals[target] = "The run-as user '#{user}' is #{user.size} characters long, and the bolt_tasks agent accepts #{run_as_limit}."
+        end
+        refusals
       end
 
       # Download task files from the server for one implementation group via
       # bolt_tasks.download, and start the task via bolt_tasks.run_no_wait
-      # once for each group of targets with equal arguments.
+      # once for each group of targets with equal arguments that run as the
+      # same user.
       #
       # @param targets [Array<Bolt::Target>] Targets sharing the same implementation
       # @param task [Bolt::Task] Task being executed
@@ -141,11 +158,12 @@ module Bolt
       # @param file_specs_json [String] The file specs of the implementation's files, as JSON
       # @param arguments_by_target [Hash{Bolt::Target => Hash}] Task parameter names to values for each target
       # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
+      # @param run_as [String, nil] The user the call names
       # @param callback [Proc] Called with :node_start and :node_result events
       # @return [Array] 2-element array:
       #   - [Hash{Bolt::Target => String}] The task ID of each target that started, empty when none did
       #   - [Array<Bolt::Result>] Error results for the targets that failed the download or did not start
-      def download_and_start_task(targets, task, implementation, file_specs_json, arguments_by_target, result_opts, &callback)
+      def download_and_start_task(targets, task, implementation, file_specs_json, arguments_by_target, result_opts, run_as:, &callback)
         environment = targets.first.options['puppet-environment']
         input_method = implementation['input_method']
 
@@ -171,11 +189,12 @@ module Bolt
         remaining = response[:responded].keys - dl_errors.keys
 
         # Start task execution. A run_no_wait request sends the same input
-        # to all of its targets.
+        # and user to all of its targets.
         task_ids = {}
-        remaining.group_by { |target| arguments_by_target[target] }.each do |arguments, arguments_targets|
-          started_ids, start_results = start_task(arguments_targets, task, input_method, file_specs_json, arguments,
-                                                  result_opts, &callback)
+        start_groups = remaining.group_by { |target| [arguments_by_target[target], run_as_user(target, run_as)] }
+        start_groups.each do |(arguments, user), start_targets|
+          started_ids, start_results = start_task(start_targets, task, input_method, file_specs_json, arguments,
+                                                  result_opts, run_as: user, &callback)
           task_ids.merge!(started_ids)
           failed_results += start_results
         end
@@ -184,7 +203,8 @@ module Bolt
       end
 
       # Start the task via bolt_tasks.run_no_wait on targets that share the
-      # same arguments, emitting a result for each target that did not start.
+      # same arguments and user, emitting a result for each target that did
+      # not start.
       #
       # @param targets [Array<Bolt::Target>] Targets that downloaded the task files
       # @param task [Bolt::Task] Task being executed
@@ -192,15 +212,16 @@ module Bolt
       # @param file_specs_json [String] The file specs of the download, as JSON
       # @param arguments [Hash] Task parameter names to values, for every target
       # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
+      # @param run_as [String, nil] The user the task runs as on every target, or nil for the Choria server's user
       # @param callback [Proc] Called with :node_result events
       # @return [Array] 2-element array:
       #   - [Hash{Bolt::Target => String}] The task ID of each target that started
       #   - [Array<Bolt::Result>] Error results for the targets that did not start
-      def start_task(targets, task, input_method, file_specs_json, arguments, result_opts, &callback)
-        logger.debug { "Starting task #{task.name} on #{target_count(targets)}" }
+      def start_task(targets, task, input_method, file_specs_json, arguments, result_opts, run_as:, &callback)
+        logger.debug { "Starting task #{task.name} on #{target_count(targets)}#{" as #{run_as}" if run_as}" }
         response = rpc_request('bolt_tasks', targets, 'bolt_tasks.run_no_wait', accept_aborted: true) do |client|
           client.run_no_wait(task: task.name, input_method: input_method,
-                             files: file_specs_json, input: arguments.to_json)
+                             files: file_specs_json, input: arguments.to_json, **(run_as ? { run_as: run_as } : {}))
         end
         # A reply with statuscode 1 lands in :responded like a download
         # failure does, so it is moved to the errors the same way. Otherwise
