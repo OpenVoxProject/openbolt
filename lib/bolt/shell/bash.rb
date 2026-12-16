@@ -10,6 +10,7 @@ module Bolt
       NOEXEC_HINT = "\n\nThis might be caused by the default tmpdir being mounted " \
                     "using 'noexec'. See https://docs.openvoxproject.org/openbolt/latest/troubleshooting.html" \
                     "#my-task-fails-with-a-permission-denied-error-noexec-issue for details and workarounds."
+      SUDO_PROMPT = '[sudo] Bolt needs to run as another user, password: '
 
       def initialize(target, conn)
         super
@@ -190,7 +191,7 @@ module Bolt
       # If error is not sudo-related, return the stderr string to be added to
       # node output
       def handle_sudo(stdin, err, sudo_stdin)
-        if err.include?(sudo_prompt)
+        if err.include?(SUDO_PROMPT)
           # A wild sudo prompt has appeared!
           if @sudo_password
             stdin.write("#{@sudo_password}\n")
@@ -347,6 +348,17 @@ module Bolt
         command.is_a?(String) ? command : Shellwords.shelljoin(command)
       end
 
+      # Returns the words that go in front of a command to run it as the user.
+      # This is a class method, since the Choria transport has no shell object.
+      def self.run_as_prefix(target, user)
+        words = if target.options['run-as-command']
+                  target.options['run-as-command'] + [user]
+                else
+                  [target.options['sudo-executable'] || 'sudo', '-S', '-H', '-u', user, '-p', SUDO_PROMPT]
+                end
+        Shellwords.shelljoin(words)
+      end
+
       def execute(command, sudoable: false, **options)
         run_as = options[:run_as] || self.run_as
         escalate = sudoable && run_as && conn.user != run_as
@@ -369,13 +381,7 @@ module Bolt
         end
 
         if escalate
-          sudo_str = if use_sudo
-                       sudo_exec = target.options['sudo-executable'] || "sudo"
-                       sudo_flags = [sudo_exec, "-S", "-H", "-u", run_as, "-p", sudo_prompt]
-                       Shellwords.shelljoin(sudo_flags)
-                     else
-                       Shellwords.shelljoin(@target.options['run-as-command'] + [run_as])
-                     end
+          sudo_str = self.class.run_as_prefix(target, run_as)
           commands.unshift('cd') if conn.reset_cwd?
           commands.unshift(sudo_success(@sudo_id)) if options[:stdin] && !options[:wrapper]
         end
@@ -501,10 +507,6 @@ module Bolt
         t&.terminate if t&.alive?
         @logger.trace { "Command aborted" }
         raise
-      end
-
-      def sudo_prompt
-        '[sudo] Bolt needs to run as another user, password: '
       end
 
       private def log_stream(to_print, stream_name)

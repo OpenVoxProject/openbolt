@@ -218,7 +218,7 @@ describe Bolt::Transport::Choria::Apply::Run do
 
       result = transport.batch_task([target], task, arguments, { run_as: 'deploy' }).first
 
-      expect(result.error_hash).to include(run_as_error(target, 'deploy'))
+      expect(result.error_hash).to include(run_as_error(target, 'deploy', 'openbolt_apply'))
       expect(requests).to be_empty
     end
   end

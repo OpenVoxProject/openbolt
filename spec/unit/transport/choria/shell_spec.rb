@@ -9,6 +9,9 @@ describe Bolt::Transport::Choria do
   include_context 'choria task'
   include BoltSpec::Sensitive
 
+  # The words the Bash shell puts in front of a command to run it as deploy
+  let(:sudo) { 'sudo -S -H -u deploy -p \[sudo\]\ Bolt\ needs\ to\ run\ as\ another\ user,\ password:\ ' }
+
   describe '#generate_tmpdir_path' do
     it 'generates a path under the target tmpdir with a uuid suffix' do
       allow(SecureRandom).to receive(:uuid).and_return('test-uuid')
@@ -365,6 +368,21 @@ describe Bolt::Transport::Choria do
         expect(results.find { |result| result.target == target }.value['stdout']).to eq('posix')
         expect(starts).to eq([[command, ['node1.example.com']]])
       end
+
+      it 'counts the words that run the command as another user toward the limit' do
+        stub_agents(target, %w[rpcutil shell])
+        expect(mock_rpc_client).not_to receive(:start)
+        # Under the limit alone, and over it with sudo and sh -c in front
+        command = 'x' * 10_200
+
+        result = transport.batch_command([target], command, { run_as: 'deploy' }).first
+
+        expect(result.error_hash).to include(
+          'kind' => 'bolt/choria-command-too-long',
+          'msg' => "The command is #{"#{sudo} sh -c #{command}".length} characters long as the shell agent receives it, and the " \
+                   'shell agent accepts 10240. Run it as a script instead.'
+        )
+      end
     end
 
     describe 'env_vars' do
@@ -462,80 +480,75 @@ describe Bolt::Transport::Choria do
 
     describe 'run_as' do
       let(:command_output) { { 'stdout' => 'ok', 'stderr' => '', 'merged_output' => 'ok', 'exit_code' => 0 } }
+      let!(:starts) { record_shell_starts('node1.example.com' => 'h1', 'node2.example.com' => 'h2') }
 
       before(:each) do
         stub_agents([target, target2], %w[rpcutil shell])
-        stub_shell_start
-        stub_shell_list
-        stub_shell_status(stdout: 'ok')
+        stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+        stub_shell_status({ target => { handle: 'h1', stdout: 'ok' }, target2 => { handle: 'h2', stdout: 'ok' } })
       end
 
-      it 'refuses a user other than root with the escalate error and sends the shell agent nothing' do
-        expect(mock_rpc_client).not_to receive(:run)
-        expect(mock_rpc_client).not_to receive(:start)
-
+      it 'runs the command through sudo as the user, in a shell of its own like the Bash shell' do
         result = transport.batch_command([target], 'hostname', { run_as: 'deploy' }).first
 
-        expect(result.error_hash).to include(run_as_error(target, 'deploy'))
+        expect(starts).to eq([["#{sudo} sh -c hostname", ['node1.example.com']]])
+        expect(result.value).to eq(command_output)
       end
 
-      it "refuses the user of the target's run-as option" do
+      it "runs the command as the user of the target's run-as option" do
         inventory.set_config(target, %w[choria run-as], 'deploy')
-        expect(mock_rpc_client).not_to receive(:start)
 
-        result = transport.batch_command([target], 'hostname', {}).first
+        transport.batch_command([target], 'hostname', {})
 
-        expect(result.error_hash).to include(run_as_error(target, 'deploy'))
+        expect(starts.first.first).to eq("#{sudo} sh -c hostname")
       end
 
-      it "refuses a user other than root on the call over root in the target's run-as option" do
-        inventory.set_config(target, %w[choria run-as], 'root')
-        expect(mock_rpc_client).not_to receive(:start)
+      it "runs the command as the user of the call over the target's run-as option" do
+        inventory.set_config(target, %w[choria run-as], 'other')
 
-        result = transport.batch_command([target], 'hostname', { run_as: 'deploy' }).first
+        transport.batch_command([target], 'hostname', { run_as: 'deploy' })
 
-        expect(result.error_hash).to include(run_as_error(target, 'deploy'))
+        expect(starts.first.first).to eq("#{sudo} sh -c hostname")
       end
 
-      it "runs the command for root on the call over another user in the target's run-as option" do
+      it "runs the command unchanged for root on the call over another user in the target's run-as option" do
         inventory.set_config(target, %w[choria run-as], 'deploy')
 
         result = transport.batch_command([target], 'hostname', { run_as: 'root' }).first
 
+        expect(starts.first.first).to eq('hostname')
         expect(result.value).to eq(command_output)
       end
 
-      it 'runs the command unchanged for root' do
-        expect(mock_rpc_client).to receive(:start).with(command: 'hostname').and_return([make_shell_start_result(target)])
+      it 'puts the env vars inside sudo and the shell, like the Bash shell' do
+        transport.batch_command([target], 'echo $MY_VAR', { run_as: 'deploy', env_vars: { 'MY_VAR' => 'hello' } })
 
-        result = transport.batch_command([target], 'hostname', { run_as: 'root' }).first
-
-        expect(result.value).to eq(command_output)
+        expect(starts.first.first).to eq("#{sudo} /usr/bin/env MY_VAR=hello sh -c echo\\ \\$MY_VAR")
       end
 
-      it 'runs the command on a Windows target whatever the user' do
-        stub_agents(target, %w[rpcutil shell], os_family: 'windows')
+      it 'puts run-as-command and the user in place of sudo' do
+        inventory.set_config(target, %w[choria run-as-command], %w[sudo -nkSEu])
 
-        result = transport.batch_command([target], 'hostname', { run_as: 'deploy' }).first
+        transport.batch_command([target], 'hostname', { run_as: 'deploy' })
 
-        expect(result.value).to eq(command_output)
+        expect(starts.first.first).to eq('sudo -nkSEu deploy sh -c hostname')
       end
 
-      it 'runs the command on the other targets of a batch with a refused target' do
-        inventory.set_config(target2, %w[choria run-as], 'deploy')
-        started_on = nil
-        allow(mock_rpc_client).to receive(:start) do
-          started_on = mock_rpc_client.options[:filter]['identity'].dup
-          [make_shell_start_result(target)]
-        end
-        events = []
+      it 'puts sudo-executable in place of sudo' do
+        inventory.set_config(target, %w[choria sudo-executable], '/usr/local/bin/sudo')
 
-        results = transport.batch_command([target, target2], 'hostname', {}, []) { |event| events << event }
+        transport.batch_command([target], 'hostname', { run_as: 'deploy' })
 
-        expect(started_on).to eq(%w[node1.example.com])
-        expect(results.find { |result| result.target == target }.value).to eq(command_output)
-        expect(results.find { |result| result.target == target2 }.error_hash).to include(run_as_error(target2, 'deploy'))
-        expect(events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }).to contain_exactly(target, target2)
+        expect(starts.first.first).to eq("/usr/local/bin/#{sudo} sh -c hostname")
+      end
+
+      it 'runs the command on a Windows target without sudo, since run-as has no effect there, like with the PowerShell shell' do
+        stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+
+        transport.batch_command([target, target2], 'hostname', { run_as: 'deploy' })
+
+        expect(starts).to contain_exactly(["#{sudo} sh -c hostname", ['node1.example.com']],
+                                          [transport.powershell_cmd('hostname'), ['node2.example.com']])
       end
     end
 
@@ -675,14 +688,79 @@ describe Bolt::Transport::Choria do
       expect(finishes.length).to eq(2)
     end
 
-    it 'refuses a run_as user other than root with the escalate error and sends the shell agent nothing' do
+    it 'gives the user the tmpdir once the script and its run file are staged, and starts the run file through sudo' do
       stub_agents(target, %w[rpcutil shell])
-      expect(mock_rpc_client).not_to receive(:run)
+      runs = record_shell_runs
+      starts = record_shell_starts('node1.example.com' => 'h1')
+      stub_shell_list({ target => { handle: 'h1' } })
+      stub_shell_status({ target => { handle: 'h1', stdout: 'hello' } })
+
+      result = transport.batch_script([target], script_path, [], { run_as: 'deploy' }, []).first
+
+      expect(result.value).to include('stdout' => 'hello')
+      expect(uploaded_files(runs.map(&:first)).keys).to eq(%w[/tmp/bolt-choria-test-uuid/test_script.sh /tmp/bolt-choria-test-uuid/bolt_run.sh])
+      expect(runs.map(&:first).last(2)).to eq(['chown -R -- deploy /tmp/bolt-choria-test-uuid', 'rm -rf -- /tmp/bolt-choria-test-uuid'])
+      expect(starts).to eq([["#{sudo} sh /tmp/bolt-choria-test-uuid/bolt_run.sh", ['node1.example.com']]])
+    end
+
+    it "fails a target where the tmpdir cannot be given to the user, with the Bash shell's error, and starts nothing there" do
+      stub_agents(target, %w[rpcutil shell])
+      runs = []
+      allow(mock_rpc_client).to receive(:run) do |args|
+        identities = mock_rpc_client.options[:filter]['identity'].dup
+        runs << [args[:command], identities]
+        failing = args[:command].start_with?('chown')
+        identities.map do |identity|
+          make_shell_run_result(identity, stderr: failing ? "chown: invalid user: 'deploy'" : '', exitcode: failing ? 1 : 0)
+        end
+      end
       expect(mock_rpc_client).not_to receive(:start)
 
       result = transport.batch_script([target], script_path, [], { run_as: 'deploy' }, []).first
 
-      expect(result.error_hash).to include(run_as_error(target, 'deploy'))
+      expect(result.error_hash).to include('kind' => 'puppetlabs.tasks/task_file_error',
+                                           'msg' => "Could not change owner of '/tmp/bolt-choria-test-uuid' to deploy: " \
+                                                    "chown: invalid user: 'deploy'")
+      expect(runs.last).to eq(['rm -rf -- /tmp/bolt-choria-test-uuid', ['node1.example.com']])
+    end
+
+    it 'runs a script on a Windows target without sudo and without a chown, since run-as has no effect there' do
+      stub_agents(target, %w[rpcutil shell], os_family: 'windows')
+      runs = record_shell_runs
+      starts = record_shell_starts('node1.example.com' => 'h1')
+      stub_shell_list({ target => { handle: 'h1' } })
+      stub_shell_status({ target => { handle: 'h1', stdout: 'hello' } })
+
+      transport.batch_script([target], script_path, [], { run_as: 'deploy' }, [])
+
+      scripts = runs.map { |command, _| Base64.decode64(command.split.last).force_encoding('UTF-16LE').encode('UTF-8') }
+      expect(scripts.grep(/chown/)).to be_empty
+      expect(starts).to eq([[transport.powershell_cmd(transport.run_file_command(target, 'C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1')),
+                             ['node1.example.com']]])
+    end
+
+    %w[POSIX Windows].each do |first|
+      it "gives the user the tmpdir and starts the script through sudo only on the POSIX target of a batch that has its #{first} target first" do
+        stub_agents(target, %w[rpcutil shell])
+        stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+        runs = record_shell_runs
+        starts = record_shell_starts('node1.example.com' => 'h1', 'node2.example.com' => 'h2')
+        stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+        stub_shell_status({ target => { handle: 'h1', stdout: 'hello' }, target2 => { handle: 'h2', stdout: 'hello' } })
+        targets = first == 'POSIX' ? [target, target2] : [target2, target]
+
+        transport.batch_script(targets, script_path, [], { run_as: 'deploy' }, [])
+
+        windows_scripts = runs.filter_map do |command, identities|
+          Base64.decode64(command.split.last).force_encoding('UTF-16LE').encode('UTF-8') if identities == ['node2.example.com']
+        end
+        expect(runs).to include(['chown -R -- deploy /tmp/bolt-choria-test-uuid', ['node1.example.com']])
+        expect(windows_scripts.grep(/chown/)).to be_empty
+        expect(starts).to contain_exactly(
+          ["#{sudo} sh /tmp/bolt-choria-test-uuid/bolt_run.sh", ['node1.example.com']],
+          [transport.powershell_cmd(transport.run_file_command(target2, 'C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1')), ['node2.example.com']]
+        )
+      end
     end
 
     it 'gives every target an error result and sends the shell agent nothing when the tmpdir is not an absolute path' do
@@ -748,6 +826,13 @@ describe Bolt::Transport::Choria do
       it 'escapes script arguments' do
         transport.batch_script([target], script_path, ['arg with spaces'], {}, [])
         expect(script_command).to include("arg\\ with\\ spaces")
+      end
+
+      it 'escapes the user and the tmpdir in the chown command' do
+        inventory.set_config(target, %w[choria tmpdir], '/tmp/my dir')
+
+        transport.batch_script([target], script_path, [], { run_as: 'al ice' }, [])
+        expect(run_commands).to include('chown -R -- al\ ice /tmp/my\ dir/bolt-choria-test-uuid')
       end
 
       it 'prepends interpreter when script_interpreter option is set' do
@@ -1196,6 +1281,63 @@ describe Bolt::Transport::Choria do
     it 'uploads task file, makes executable, and runs it' do
       result = transport.batch_task([target], task, {}).first
       expect(result.value).to eq('result' => 'ok')
+    end
+
+    it 'gives the user the tmpdir once the task is staged, and starts its run file through sudo' do
+      runs = record_shell_runs
+      starts = record_shell_starts('node1.example.com' => 'test-handle-uuid')
+
+      result = transport.batch_task([target], task, {}, { run_as: 'deploy' }).first
+
+      expect(result.value).to eq('result' => 'ok')
+      expect(runs.map(&:first).last(2)).to eq(['chown -R -- deploy /tmp/bolt-choria-test-uuid', 'rm -rf -- /tmp/bolt-choria-test-uuid'])
+      expect(starts).to eq([["#{sudo} sh /tmp/bolt-choria-test-uuid/bolt_run.sh", ['node1.example.com']]])
+    end
+
+    it "excludes a target where the tmpdir cannot be given to the user, with the Bash shell's error, and starts the task on the rest" do
+      stub_agents([target, target2], %w[rpcutil shell])
+      inventory.set_config(target2, %w[choria task-agent], 'shell')
+      allow(mock_rpc_client).to receive(:run) do |args|
+        failing = args[:command].start_with?('chown') ? ['node2.example.com'] : []
+        mock_rpc_client.options[:filter]['identity'].map do |name|
+          exitcode = failing.include?(name) ? 1 : 0
+          make_shell_run_result(name, stderr: exitcode.zero? ? '' : "chown: invalid user: 'deploy'", exitcode: exitcode)
+        end
+      end
+      starts = record_shell_starts('node1.example.com' => 'test-handle-uuid')
+
+      results = transport.batch_task([target, target2], task, {}, { run_as: 'deploy' })
+
+      expect(results.find { |result| result.target == target }.value).to eq('result' => 'ok')
+      failed = results.find { |result| result.target == target2 }
+      expect(failed.error_hash).to include('kind' => 'puppetlabs.tasks/task_file_error',
+                                           'msg' => "Could not change owner of '/tmp/bolt-choria-test-uuid' to deploy: " \
+                                                    "chown: invalid user: 'deploy'")
+      expect(starts.map(&:last)).to eq([['node1.example.com']])
+    end
+
+    it "gives the user of the targets' run-as option the tmpdir and starts the task through sudo only on the POSIX target of a batch" do
+      stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+      inventory.set_config(target2, %w[choria task-agent], 'shell')
+      [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria run-as], 'deploy') }
+      allow(File).to receive(:binread).with('/path/to/crosstask.ps1').and_return('Write-Output ok')
+      allow(File).to receive(:binread).with('/path/to/crosstask.sh').and_return(task_content)
+      runs = record_shell_runs
+      starts = record_shell_starts('node1.example.com' => 'h1', 'node2.example.com' => 'h2')
+      stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+      stub_shell_status({ target => { handle: 'h1', stdout: '{}' }, target2 => { handle: 'h2', stdout: '{}' } })
+
+      transport.batch_task([target, target2], cross_platform_task, {})
+
+      windows_scripts = runs.filter_map do |command, identities|
+        Base64.decode64(command.split.last).force_encoding('UTF-16LE').encode('UTF-8') if identities == ['node2.example.com']
+      end
+      expect(runs).to include(['chown -R -- deploy /tmp/bolt-choria-test-uuid', ['node1.example.com']])
+      expect(windows_scripts.grep(/chown/)).to be_empty
+      expect(starts).to contain_exactly(
+        ["#{sudo} sh /tmp/bolt-choria-test-uuid/bolt_run.sh", ['node1.example.com']],
+        [transport.powershell_cmd(transport.run_file_command(target2, 'C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1')), ['node2.example.com']]
+      )
     end
 
     it 'gives the target an error result and sends the shell agent nothing when the tmpdir is not an absolute path' do

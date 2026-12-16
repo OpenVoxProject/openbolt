@@ -49,7 +49,7 @@ describe Bolt::Transport::Choria do
     it 'refuses a run_as user other than root with the escalate error and builds no client' do
       results = transport.batch_upload([target], source, destination, { run_as: 'deploy' })
 
-      expect(results.first.error_hash).to include(run_as_error(target, 'deploy'))
+      expect(results.first.error_hash).to include(run_as_error(target, 'deploy', 'file_transfer'))
       expect(library.clients).to be_empty
     end
 
@@ -299,7 +299,7 @@ describe Bolt::Transport::Choria do
     it 'refuses a run_as user other than root with the escalate error and builds no client' do
       results = transport.batch_download([target], '/var/log/app.log', workdir, { run_as: 'deploy' })
 
-      expect(results.first.error_hash).to include(run_as_error(target, 'deploy'))
+      expect(results.first.error_hash).to include(run_as_error(target, 'deploy', 'file_transfer'))
       expect(library.clients).to be_empty
     end
 
@@ -362,7 +362,7 @@ describe Bolt::Transport::Choria do
     it 'refuses a run_as user other than root in its options and builds no client' do
       result = transport.download(target, '/var/log/app.log', '/srv/logs', { run_as: 'deploy' })
 
-      expect(result.error_hash).to include(run_as_error(target, 'deploy'))
+      expect(result.error_hash).to include(run_as_error(target, 'deploy', 'file_transfer'))
       expect(library.clients).to be_empty
     end
   end

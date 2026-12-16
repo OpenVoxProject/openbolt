@@ -168,9 +168,25 @@ describe Bolt::Transport::Choria do
   end
 
   context 'with run_as' do
-    it 'fails a command for a user other than root' do
+    it 'runs a command as a user other than root through sudo' do
       result = runner.batch_command([target], 'whoami', run_as: 'nobody').first
-      expect(result.error_hash).to include(run_as_error(target, 'nobody'))
+      expect(result['stdout']).to eq("nobody\n")
+    end
+
+    it 'runs a script as the user from a tmpdir that the user owns and that the run removes' do
+      with_tempfile_containing('script', "#!/bin/sh\nid -un\nstat -c %U \"$0\"\necho \"$0\"\n", '.sh') do |file|
+        result = runner.batch_script([target], file.path, [], run_as: 'nobody').first
+        user, owner, script = result['stdout'].lines(chomp: true)
+        expect([user, owner]).to eq(%w[nobody nobody])
+        expect(runner.run_command(target, "test -e #{File.dirname(script)}")['exit_code']).to eq(1)
+      end
+    end
+
+    it 'runs a task through the shell agent as the user' do
+      with_task_containing('tasks_test', "#!/bin/sh\nid -un", 'environment', '.sh') do |task|
+        result = runner.batch_task([target], task, {}, run_as: 'nobody').first
+        expect(result.message).to eq("nobody\n")
+      end
     end
 
     it 'runs a command for root' do

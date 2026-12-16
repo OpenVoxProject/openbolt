@@ -225,6 +225,21 @@ module Bolt
         end
       end
 
+      # The user an operation runs as on a target, or nil when it runs as the
+      # Choria server's user. That is the case for root, which the Choria
+      # server runs as, and on Windows, where run-as has no effect, like with
+      # the PowerShell shell. The call's user comes before the run-as option.
+      #
+      # @param target [Bolt::Target] The target the operation runs on
+      # @param run_as [String, nil] The user the call names
+      # @return [String, nil]
+      def run_as_user(target, run_as)
+        return nil if windows_target?(target)
+
+        user = run_as || target.options['run-as']
+        user unless user == 'root'
+      end
+
       # Whether the target's tmpdir counts as set. The merged options
       # cannot show what the user set, so a value that differs from the
       # default counts as set.

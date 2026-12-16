@@ -6,11 +6,11 @@ ADD --chmod=0644 https://apt.voxpupuli.org/openvox9-release-ubuntu26.04.deb /tmp
 # The apt module needs gpg for the Choria repository's key. The choria
 # package's postinst runs systemctl enable, and the mcollective module
 # manages a cron entry, so both tools have to exist here even though neither
-# daemon runs in these containers
+# daemon runs in these containers. The run-as examples need sudo
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates /tmp/openvox9-release.deb \
     && apt-get update \
-    && apt-get install -y --no-install-recommends cron git gnupg2 openssh-client openvox-agent systemd \
+    && apt-get install -y --no-install-recommends cron git gnupg2 openssh-client openvox-agent sudo systemd \
     && rm -rf /var/lib/apt/lists/* /tmp/openvox9-release.deb
 
 ARG ENVIRONMENT=/etc/puppetlabs/code/environments/production
