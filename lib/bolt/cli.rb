@@ -430,10 +430,16 @@ module Bolt
           # The check resolves the inventory, so it must stay behind the removal of the plugin cache
           # above. In front of it, a run with --clear-cache and --query or --rerun would resolve the
           # inventory from the cache that the flag is meant to remove.
-          if options[:tty] && options[:targets] && options[:subcommand] != 'plan' &&
+          choria_warnings = {
+            tty: ['choria_tty', 'The --tty flag has no effect on targets that use the Choria transport, ' \
+                                'which runs commands without a terminal.'],
+            concurrency: ['choria_concurrency', 'The --concurrency flag does not limit how many targets that use the Choria ' \
+                                                'transport run at once, since the transport sends each request to every ' \
+                                                'target of a batch.']
+          }.select { |flag, _warning| options[flag] }
+          if choria_warnings.any? && options[:targets] && options[:subcommand] != 'plan' &&
              inventory.get_targets(options[:targets], ext_glob: true).any? { |target| target.transport == 'choria' }
-            Bolt::Logger.warn('choria_tty', 'The --tty flag has no effect on targets that use the Choria transport, ' \
-                                            'which runs commands without a terminal.')
+            choria_warnings.each_value { |id, message| Bolt::Logger.warn(id, message) }
           end
 
           case command

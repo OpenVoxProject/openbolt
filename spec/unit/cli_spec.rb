@@ -616,9 +616,11 @@ describe Bolt::CLI do
                                                  .and_return([double('target', transport: 'ssh'), double('target', transport: 'choria')])
 
         cli.execute(options)
-        expect(@log_output.readlines).to include(
+        log = @log_output.readlines
+        expect(log).to include(
           /WARN .* The --tty flag has no effect on targets that use the Choria transport, which runs commands without a terminal\. \[ID: choria_tty\]/
         )
+        expect(log).not_to include(/choria_concurrency/)
       end
 
       it 'does not warn when the targets use another transport' do
@@ -646,6 +648,38 @@ describe Bolt::CLI do
 
         cli.execute(subcommand: 'plan', action: 'run', object: 'myplan', targets: ['web1,web2'], tty: true)
         expect(@log_output.readlines).not_to include(/choria_tty/)
+      end
+    end
+
+    describe 'the --concurrency flag' do
+      let(:options) { { subcommand: 'command', action: 'run', object: 'whoami', targets: ['web1,web2'], concurrency: 5 } }
+
+      it 'warns that it does not limit the targets when a target uses the Choria transport, and does not warn about --tty' do
+        allow(inventory).to receive(:get_targets).with(['web1,web2'], ext_glob: true)
+                                                 .and_return([double('target', transport: 'ssh'), double('target', transport: 'choria')])
+        warning = 'The --concurrency flag does not limit how many targets that use the Choria transport run at once, ' \
+                  'since the transport sends each request to every target of a batch. [ID: choria_concurrency]'
+
+        cli.execute(options)
+        log = @log_output.readlines
+        expect(log).to include(/WARN .* #{Regexp.escape(warning)}/)
+        expect(log).not_to include(/choria_tty/)
+      end
+
+      it 'does not warn when the targets use another transport' do
+        allow(inventory).to receive(:get_targets).and_return([double('target', transport: 'ssh')])
+
+        cli.execute(options)
+        expect(@log_output.readlines).not_to include(/choria_concurrency/)
+      end
+
+      it 'warns about it and about the --tty flag when both are given and a target uses the Choria transport' do
+        allow(inventory).to receive(:get_targets).and_return([double('target', transport: 'choria')])
+
+        cli.execute(options.merge(tty: true))
+        log = @log_output.readlines
+        expect(log).to include(/WARN .* \[ID: choria_concurrency\]/)
+        expect(log).to include(/WARN .* \[ID: choria_tty\]/)
       end
     end
 
