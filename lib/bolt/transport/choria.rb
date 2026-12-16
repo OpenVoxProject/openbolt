@@ -159,11 +159,11 @@ module Bolt
         end
         # Every option is part of the key, so that a value a batch method reads
         # from a batch's first target is the value of every target of the
-        # batch. The exceptions are host and run-as, which are read for each
-        # target, collective, which is in the key through collective_for, and
-        # the options of the client, which is configured once for the process.
+        # batch. The exceptions are host, which is read for each target,
+        # collective, which is in the key through collective_for, and the
+        # options of the client, which is configured once for the process.
         batch_options = Bolt::Config::Transport::Choria::OPTIONS -
-                        %w[brokers collective config-file host mcollective-certname run-as ssl-ca ssl-cert ssl-key]
+                        %w[brokers collective config-file host mcollective-certname ssl-ca ssl-cert ssl-key]
         grouped.group_by { |target| [collective_for(target), target.options.slice(*batch_options)] }.values + alone.zip
       end
 
@@ -224,7 +224,7 @@ module Bolt
                        when 'bolt_tasks'
                          run_task_via_bolt_tasks(capable, task, unwrapped_by_target, result_opts, &recorder)
                        when 'shell'
-                         run_task_via_shell(capable, task, unwrapped_by_target, result_opts, &recorder)
+                         run_task_via_shell(capable, task, unwrapped_by_target, result_opts, run_as: options[:run_as], &recorder)
                        else
                          raise Bolt::Error.new(
                            "Unsupported task-agent '#{chosen_agent}'",

@@ -69,11 +69,17 @@ module Bolt
           # command would run with nobody polling it.
           commands = shell_targets.group_by { |target| windows_target?(target) }.values.filter_map do |platform_targets|
             first_target = platform_targets.first
+            user = run_as_user(first_target, options[:run_as])
+            # With sudo in front, the command runs in a shell of its own, like
+            # with the Bash shell, so every command of the line runs as the user.
             platform_command = command
-            platform_command = "sh -c #{Shellwords.shellescape(command)}" if env_vars&.any? && needs_shell && !windows_target?(first_target)
+            if !windows_target?(first_target) && (user || (env_vars&.any? && needs_shell))
+              platform_command = "sh -c #{Shellwords.shellescape(command)}"
+            end
             platform_command = prepend_env_vars(first_target, platform_command, env_vars, 'run_command env_vars')
-            start_length = shell_agent_command(first_target, platform_command).length
-            next [platform_targets, platform_command] if start_length <= start_limit
+            start_command = prepend_run_as(first_target, platform_command, user)
+            start_length = shell_agent_command(first_target, start_command).length
+            next [platform_targets, start_command] if start_length <= start_limit
 
             # The client library would refuse the start with an error that
             # names neither this length nor a way out.
@@ -135,7 +141,8 @@ module Bolt
                       end
             command = prepend_env_vars(first_target, command, options[:env_vars], 'run_script env_vars')
             { targets: platform_targets, command: command, tmpdir: tmpdir,
-              executable_content: script_content, executable_path: remote_path }
+              executable_content: script_content, executable_path: remote_path,
+              run_as: run_as_user(first_target, options[:run_as]) }
           end
 
           results + run_shell_jobs(jobs, timeout, result_opts, &recorder)
@@ -144,11 +151,12 @@ module Bolt
 
       # Stage the job of each platform, start every job, and poll them
       # together. Each job gets its tmpdir, its executable, and a run file
-      # with its command, and starts the run file. Each tmpdir is removed
-      # from every target of its job.
+      # with its command, and starts the run file. A job with a run-as user
+      # gives the user its tmpdir before the start and starts its run file
+      # through sudo. Each tmpdir is removed from every target of its job.
       #
-      # @param jobs [Array<Hash>] One job for each platform, with :targets, :command, :tmpdir, and the
-      #   :executable_content and :executable_path of the file to stage
+      # @param jobs [Array<Hash>] One job for each platform, with :targets, :command, :tmpdir, the
+      #   :executable_content and :executable_path of the file to stage, and :run_as, the user from run_as_user
       # @param timeout [Numeric] Maximum seconds to wait for the jobs
       # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
       # @param callback [Proc] Called with :node_result events
@@ -184,7 +192,10 @@ module Bolt
             results += run_file_results
           end
 
-          [active_targets, run_file_command(first_target, run_file)]
+          active_targets, chown_results = chown_tmpdir(active_targets, job[:run_as], tmpdir, result_opts, &callback)
+          results += chown_results
+
+          [active_targets, prepend_run_as(first_target, run_file_command(first_target, run_file), job[:run_as])]
         end
 
         results + start_and_poll(starts, timeout, result_opts, &callback)
@@ -266,6 +277,27 @@ module Bolt
         !base.nil? && name.match?(/\A#{TMPDIR_NAME_PREFIX}[A-Za-z0-9_-]+\z/o) && path == join_path(target, base, name)
       end
 
+      # Give the user the tmpdir on the targets of one platform, once
+      # everything is staged in it, emitting a result for each target where
+      # that fails. The error is the Bash shell's for a failed chown.
+      # Returns the targets unchanged without a user. Raises for a path that
+      # is not a tmpdir that the transport built for the targets.
+      #
+      # @param targets [Array<Bolt::Target>] Targets that have everything staged in the tmpdir
+      # @param user [String, nil] The user the job runs as, from run_as_user
+      # @param tmpdir [String] Absolute path to the tmpdir on the remote node
+      # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
+      # @param callback [Proc] Called with :node_result events
+      # @return [Array] 2-element array:
+      #   - [Array<Bolt::Target>] Targets where the user owns the tmpdir
+      #   - [Array<Bolt::Result>] Error results for the other targets
+      def chown_tmpdir(targets, user, tmpdir, result_opts, &callback)
+        return [targets, []] if user.nil? || targets.empty?
+
+        failures = shell_run(targets, chown_tmpdir_command(targets.first, user, tmpdir), description: "change owner of '#{tmpdir}' to #{user}")
+        [targets - failures.keys, emit_results(failures, **result_opts, &callback)]
+      end
+
       # Clean up a remote tmpdir on targets, logging per-target failures.
       # Used in the ensure blocks of run_shell_jobs and run_task_via_shell.
       #
@@ -301,9 +333,10 @@ module Bolt
       # @param task [Bolt::Task] Task to execute
       # @param arguments_by_target [Hash{Bolt::Target => Hash}] Task parameter names to values for each target
       # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
+      # @param run_as [String, nil] The user the call names
       # @param callback [Proc] Called with :node_start and :node_result events
       # @return [Array<Bolt::Result>] Results for all targets
-      def run_task_via_shell(targets, task, arguments_by_target, result_opts, &callback)
+      def run_task_via_shell(targets, task, arguments_by_target, result_opts, run_as:, &callback)
         logger.debug { "Running task #{task.name} via shell agent on #{target_count(targets)}" }
         tmpdir_results = tmpdir_errors(targets, result_opts, &callback)
         return tmpdir_results if tmpdir_results.any?
@@ -325,13 +358,17 @@ module Bolt
             impl_targets.group_by { |target| windows_target?(target) }.values.map do |platform_targets|
               first_target = platform_targets.first
               tmpdir = generate_tmpdir_path(first_target)
+              user = run_as_user(first_target, run_as)
               cleanup_entries << { targets: platform_targets, tmpdir: tmpdir }
               ready_targets, upload_results = upload_task(platform_targets, task, implementation, tmpdir, arguments_by_target,
                                                           result_opts, &callback)
               results += upload_results
+              ready_targets, chown_results = chown_tmpdir(ready_targets, user, tmpdir, result_opts, &callback)
+              results += chown_results
               # Each node runs the run file it was given, so one start reaches
               # every target of a platform of an implementation
-              [ready_targets, run_file_command(first_target, run_file_path(first_target, tmpdir))]
+              start_command = run_file_command(first_target, run_file_path(first_target, tmpdir))
+              [ready_targets, prepend_run_as(first_target, start_command, user)]
             end
           end
 

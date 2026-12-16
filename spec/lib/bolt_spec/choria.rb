@@ -72,10 +72,10 @@ module BoltSpec
     end
 
     # The error hash of a POSIX target refused for a run-as user other than root.
-    def run_as_error(target, user)
+    def run_as_error(target, user, agent)
       { 'kind' => 'puppetlabs.tasks/escalate-error',
-        'msg' => "Cannot run as user '#{user}' on #{target.safe_name}. The Choria transport runs everything " \
-                 "as the Choria server's user and accepts only 'root' for run-as." }
+        'msg' => "Cannot run as user '#{user}' on #{target.safe_name} through the '#{agent}' agent, " \
+                 "which runs everything as the Choria server's user." }
     end
 
     # --- bolt_tasks result builders ---
