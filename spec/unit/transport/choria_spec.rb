@@ -267,8 +267,9 @@ describe Bolt::Transport::Choria do
     it 'puts targets of 1 collective into separate batches when they differ in an option a batch reads from its first target' do
       values = { 'apply-timeout' => 10, 'broker-timeout' => 10, 'cleanup' => false, 'command-timeout' => 10,
                  'file-transfer-timeout' => 10, 'interpreters' => { '.rb' => '/usr/bin/ruby' }, 'message-data-size' => 10,
-                 'puppet-environment' => 'staging', 'rpc-timeout' => 10, 'task-agent' => 'shell', 'task-timeout' => 10,
-                 'tmpdir' => '/var/tmp', 'upload-batch-size' => 10 }
+                 'puppet-environment' => 'staging', 'rpc-timeout' => 10, 'run-as-command' => %w[sudo -nu],
+                 'sudo-executable' => '/usr/local/bin/sudo', 'task-agent' => 'shell', 'task-timeout' => 10, 'tmpdir' => '/var/tmp',
+                 'upload-batch-size' => 10 }
 
       values.each do |option, value|
         other = inventory.get_target("choria://#{option}.example.com")

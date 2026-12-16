@@ -435,7 +435,10 @@ module Bolt
                                 'which runs commands without a terminal.'],
             concurrency: ['choria_concurrency', 'The --concurrency flag does not limit how many targets that use the Choria ' \
                                                 'transport run at once, since the transport sends each request to every ' \
-                                                'target of a batch.']
+                                                'target of a batch.'],
+            'sudo-password': ['choria_sudo_password', 'The --sudo-password and --sudo-password-prompt flags have no effect on ' \
+                                                      'targets that use the Choria transport, since the Choria server runs as ' \
+                                                      'root and sudo asks root for no password.']
           }.select { |flag, _warning| options[flag] }
           if choria_warnings.any? && options[:targets] && options[:subcommand] != 'plan' &&
              inventory.get_targets(options[:targets], ext_glob: true).any? { |target| target.transport == 'choria' }

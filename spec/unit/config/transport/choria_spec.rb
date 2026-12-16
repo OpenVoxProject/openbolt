@@ -21,8 +21,10 @@ describe Bolt::Config::Transport::Choria do
 
   context 'validating' do
     include_examples 'interpreters'
+    include_examples 'sudoable'
 
-    %w[task-agent config-file collective host mcollective-certname puppet-environment run-as ssl-ca ssl-cert ssl-key tmpdir].each do |opt|
+    %w[task-agent config-file collective host mcollective-certname puppet-environment run-as ssl-ca ssl-cert ssl-key
+       sudo-executable tmpdir].each do |opt|
       it "#{opt} rejects non-string value" do
         data[opt] = 100
         expect { transport.new(data) }.to raise_error(Bolt::ValidationError)
@@ -90,6 +92,10 @@ describe Bolt::Config::Transport::Choria do
       data['run-as'] = 'deploy'
       expect(transport.new(data)['run-as']).to eq('deploy')
       expect(transport.options).to include('run-as')
+    end
+
+    it 'leaves out sudo-password, so that the command line does not pass it to the transport' do
+      expect(transport.options).not_to include('sudo-password')
     end
 
     it 'cleanup errors with wrong type' do

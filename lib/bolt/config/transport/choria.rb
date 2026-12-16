@@ -7,6 +7,8 @@ module Bolt
   class Config
     module Transport
       class Choria < Base
+        # sudo-password is left out of the run-as options, since the Choria
+        # server runs as root and sudo asks root for no password.
         OPTIONS = %w[
           apply-timeout
           cleanup
@@ -22,7 +24,6 @@ module Bolt
           brokers
           puppet-environment
           rpc-timeout
-          run-as
           ssl-ca
           ssl-cert
           ssl-key
@@ -30,7 +31,7 @@ module Bolt
           task-timeout
           tmpdir
           upload-batch-size
-        ].sort.freeze
+        ].concat(RUN_AS_OPTIONS - %w[sudo-password]).sort.freeze
 
         DEFAULTS = {
           'apply-timeout' => 3600,
