@@ -134,17 +134,28 @@ module Bolt
       # @param targets [Array<Bolt::Target>] All targets for this operation
       # @return [Array<Array<Bolt::Target>>] Targets grouped by collective and batch options
       def batches(targets)
+        # A target without a host, or with options that fail their validation
+        # when they are first read, gets a batch of its own. Its batch method
+        # raises for it, and the error that a batch raises goes to every
+        # target of that batch, so here it goes to that target alone.
+        alone, grouped = targets.partition do |target|
+          choria_identity(target).nil?
+        rescue Bolt::ValidationError
+          true
+        end
+        return alone.zip if grouped.empty?
+
         # Populates @default_collective from the Choria config so targets
         # without an explicit collective are grouped correctly. The executor
         # asks for the batches outside its rescue, so a config error raised
-        # here would leave the plan function. All targets go into 1 batch
-        # instead, whose batch method raises the error again when it
+        # here would leave the plan function. The grouped targets go into 1
+        # batch instead, whose batch method raises the error again when it
         # configures the client, and each target gets the error as its result.
         begin
-          configure_client(targets.first)
+          configure_client(grouped.first)
         rescue Bolt::Error => e
-          logger.debug { "Putting every target into 1 batch, since the Choria client config failed: #{e.message}" }
-          return [targets]
+          logger.debug { "Putting the targets into 1 batch, since the Choria client config failed: #{e.message}" }
+          return [grouped] + alone.zip
         end
         # Every option is part of the key, so that a value a batch method reads
         # from a batch's first target is the value of every target of the
@@ -153,11 +164,7 @@ module Bolt
         # the options of the client, which is configured once for the process.
         batch_options = Bolt::Config::Transport::Choria::OPTIONS -
                         %w[brokers collective config-file host mcollective-certname run-as ssl-ca ssl-cert ssl-key]
-        # A target without a host gets a batch of its own. batch_connected?
-        # raises for it, and the executor gives an error that a batch raises
-        # to every target of that batch.
-        hostless, hosted = targets.partition { |target| choria_identity(target).nil? }
-        hosted.group_by { |target| [collective_for(target), target.options.slice(*batch_options)] }.values + hostless.zip
+        grouped.group_by { |target| [collective_for(target), target.options.slice(*batch_options)] }.values + alone.zip
       end
 
       # Override batch_task to handle multiple targets in one thread using the RPC.

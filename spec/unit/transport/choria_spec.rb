@@ -236,6 +236,34 @@ describe Bolt::Transport::Choria do
       expect(batches).to contain_exactly([target, target2], [hostless])
     end
 
+    it 'gives a target whose option is invalid a batch of its own, also when it comes first' do
+      inventory.set_config(target2, %w[choria task-agent], 'bogus')
+
+      expect(transport.batches([target, target2])).to contain_exactly([target], [target2])
+      expect(transport.batches([target2, target])).to contain_exactly([target], [target2])
+    end
+
+    it 'returns the validation error of a target whose option is invalid as its result from Bolt::Executor#run_command, ' \
+       'and runs the command on the other target' do
+      inventory.set_config(target2, %w[choria task-agent], 'bogus')
+      stub_agents(target, %w[rpcutil shell])
+      stub_shell_start
+      stub_shell_list
+      stub_shell_status(stdout: 'node1')
+      executor = Bolt::Executor.new
+      executor.transports['choria'] = Concurrent::Delay.new { transport }
+
+      [[target, target2], [target2, target]].each do |targets|
+        results = executor.run_command(targets, 'hostname')
+
+        expect(results.map(&:target)).to contain_exactly(target, target2)
+        expect(results.find(target.name).value).to include('stdout' => 'node1', 'exit_code' => 0)
+        expect(results.find(target2.name).error_hash).to include(
+          'kind' => 'bolt/validation-error', 'msg' => "task-agent must be one of bolt_tasks, shell, got 'bogus'"
+        )
+      end
+    end
+
     it 'puts targets of 1 collective into separate batches when they differ in an option a batch reads from its first target' do
       values = { 'apply-timeout' => 10, 'broker-timeout' => 10, 'cleanup' => false, 'command-timeout' => 10,
                  'file-transfer-timeout' => 10, 'interpreters' => { '.rb' => '/usr/bin/ruby' }, 'message-data-size' => 10,
@@ -289,6 +317,10 @@ describe Bolt::Transport::Choria do
 
       expect(results.map(&:target)).to contain_exactly(target, target2)
       expect(results.map(&:error_hash)).to all(include(config_error))
+    end
+
+    it 'gives a target without a host a batch of its own, apart from the 1 batch of the other targets' do
+      expect(transport.batches([target, hostless, target2])).to contain_exactly([target, target2], [hostless])
     end
   end
 
