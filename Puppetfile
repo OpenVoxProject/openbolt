@@ -29,7 +29,7 @@ mod 'puppetlabs-yumrepo_core', '3.1.0'
 mod 'puppetlabs-zone_core', '2.1.0'
 
 # Useful additional modules
-mod 'puppetlabs-package', '4.0.0'
+mod 'puppetlabs-package', '4.1.0'
 mod 'puppetlabs-puppet_conf', '3.0.0'
 mod 'puppetlabs-reboot', '6.1.0'
 
