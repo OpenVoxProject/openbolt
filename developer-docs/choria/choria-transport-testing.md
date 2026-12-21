@@ -651,7 +651,9 @@ bolt task run choria_test::hello --targets nodeA.example.com
 
 Expected: Fails with `bolt/choria-rpc-error`. The message starts with
 `bolt_tasks.download on nodeA.example.com returned RPC error: Could not download task file`,
-includes the server's 404, and ends with `(code 5)`.
+includes the server's 404 and `(code 5)`, and ends with a sentence about the
+task on the OpenVox server and the hint to run the task through the shell
+agent.
 
 Now retry with `--choria-task-agent shell` (Node A has the shell agent):
 
