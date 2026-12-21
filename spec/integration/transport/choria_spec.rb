@@ -305,7 +305,8 @@ describe Bolt::Transport::Choria do
 
       result = runner.batch_command([target], "sleep 10; touch #{marker}").first
       expect(result.error_hash).to include('kind' => 'bolt/choria-command-timeout',
-                                           'msg' => 'Command timed out after 2 seconds on choria://choria_node1')
+                                           'msg' => 'Command timed out after 2 seconds on choria://choria_node1. ' \
+                                                    'The shell agent cannot always stop a command, so it may still be running.')
       # The command started at least 2 seconds ago, so one that is still running creates the marker within 8 seconds
       sleep(10)
       expect(runner.run_command(target, "test -e #{marker}")['exit_code']).to eq(1)
@@ -321,7 +322,8 @@ describe Bolt::Transport::Choria do
       with_task_containing('tasks_test', "#!/bin/sh\nsleep 10\ntouch #{marker}", 'environment', '.sh') do |task|
         result = runner.batch_task([target], task, {}).first
         expect(result.error_hash).to include('kind' => 'bolt/choria-command-timeout',
-                                             'msg' => 'Command timed out after 2 seconds on choria://choria_node1')
+                                             'msg' => 'Command timed out after 2 seconds on choria://choria_node1. ' \
+                                                      'The shell agent cannot always stop a command, so it may still be running.')
       end
       # The task started at least 2 seconds ago, so one that is still running creates the marker within 8 seconds
       sleep(10)
