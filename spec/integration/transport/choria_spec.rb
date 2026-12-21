@@ -641,6 +641,13 @@ describe Bolt::Transport::Choria do
         expect([target, second_target].map { |node| job_directories(node) }).to eq(jobs_before)
       end
 
+      it 'applies the file as root when run-as names another user' do
+        results = run_apply_plan('file', [target], params: { 'path' => path, 'content' => "applied\n" }, config: { 'run-as' => 'nobody' })
+
+        expect(results).to contain_exactly(include('status' => 'success'))
+        expect(runner.run_command(target, "stat -c %U #{path}")['stdout']).to eq("root\n")
+      end
+
       it 'keeps the job directory of a completed run without its arguments and plugins when cleanup is off' do
         jobs_before = job_directories(target)
         results = run_apply_plan('file', [target], params: { 'path' => path, 'content' => "kept\n" }, config: { 'cleanup' => false })
