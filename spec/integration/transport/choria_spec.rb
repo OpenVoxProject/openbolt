@@ -451,6 +451,40 @@ describe Bolt::Transport::Choria do
         end
       end
     end
+
+    it 'uploads as the run-as user into a directory that the user owns, who then owns the file' do
+      expect(runner.run_command(target, "chown nobody #{remote_dir}")).to be_ok
+      destination = File.join(remote_dir, 'upload')
+
+      with_tempfile_containing('upload', 'content') do |file|
+        expect(runner.batch_upload([target], file.path, destination, run_as: 'nobody')).to all(be_ok)
+      end
+      expect(runner.run_command(target, "stat -c %U #{destination}")['stdout']).to eq("nobody\n")
+    end
+
+    it 'downloads as the run-as user a file that only the user may read' do
+      source = File.join(remote_dir, 'secret')
+      expect(runner.run_command(target, "echo secret > #{source} && chown nobody #{source} && chmod 400 #{source}")).to be_ok
+
+      Dir.mktmpdir do |destination|
+        result = runner.batch_download([target], source, destination, run_as: 'nobody').first
+
+        expect(result).to be_ok
+        expect(File.read(result['path'])).to eq("secret\n")
+      end
+    end
+
+    it 'fails a download as the run-as user of a file that only root may read, and writes nothing' do
+      source = File.join(remote_dir, 'root-only')
+      expect(runner.run_command(target, "echo secret > #{source} && chmod 600 #{source}")).to be_ok
+
+      Dir.mktmpdir do |destination|
+        result = runner.batch_download([target], source, destination, run_as: 'nobody').first
+
+        expect(result.error_hash).to include('kind' => 'bolt/choria-file-transfer-failed', 'msg' => /Permission denied/)
+        expect(Dir.children(destination)).to be_empty
+      end
+    end
   end
 
   context 'with the bolt_tasks agent and the OpenVox server' do

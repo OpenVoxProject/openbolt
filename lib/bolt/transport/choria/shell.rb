@@ -47,7 +47,7 @@ module Bolt
       def batch_command(targets, command, options = {}, position = [], &callback)
         result_opts = { action: 'command', name: command, position: position }
         with_batch_results(targets, result_opts, callback) do |recorder|
-          shell_targets, results = prepare_targets(targets, 'shell', result_opts, run_as: options[:run_as], &recorder)
+          shell_targets, results = prepare_targets(targets, 'shell', result_opts, &recorder)
           next results if shell_targets.empty?
 
           logger.debug { "Running command via shell agent on #{target_count(shell_targets)}" }
@@ -111,7 +111,7 @@ module Bolt
       def batch_script(targets, script, arguments, options = {}, position = [], &callback)
         result_opts = { action: 'script', name: script, position: position }
         with_batch_results(targets, result_opts, callback) do |recorder|
-          shell_targets, results = prepare_targets(targets, 'shell', result_opts, run_as: options[:run_as], &recorder)
+          shell_targets, results = prepare_targets(targets, 'shell', result_opts, &recorder)
           next results if shell_targets.empty?
 
           tmpdir_results = tmpdir_errors(shell_targets, result_opts, &recorder)
@@ -704,8 +704,7 @@ module Bolt
       end
 
       # Fetch stdout/stderr/exitcode from completed targets via the
-      # shell.statuses RPC action, SHELL_STATUSES_BATCH_SIZE targets per
-      # call. Requires shell agent >= 1.2.1.
+      # shell.statuses RPC action, SHELL_STATUSES_BATCH_SIZE targets per call.
       #
       # @param targets [Hash{Bolt::Target => Hash}] Completed targets mapped to { handle: uuid_string }
       # @return [Hash{Bolt::Target => Hash}] Output hash for each target
