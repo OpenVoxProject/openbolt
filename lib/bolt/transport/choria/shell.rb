@@ -31,7 +31,9 @@ module Bolt
 
       # Run a command on targets via the shell agent. The targets of each
       # platform (POSIX or Windows) get the command in the syntax of that
-      # platform, and the commands of all platforms are polled together.
+      # platform, and the commands of all platforms are polled together. The
+      # targets of a platform whose command is longer than the shell agent's
+      # start action accepts get an error before anything starts.
       #
       # @param targets [Array<Bolt::Target>] Targets in a single collective batch
       # @param command [String] Shell command to execute
@@ -57,15 +59,29 @@ module Bolt
           # without any has nothing for a shell to expand, so it runs straight
           # from /usr/bin/env and shell.kill still reaches it
           needs_shell = command.match?(/[*?{}\[\]<>()~&|\\$;'\x60"\n#]/)
+          start_limit = ddl_input_limit('shell', 'start', :command)
 
           # Every platform's command is built before the first start. If a later
           # platform's command raised after an earlier one had started, that
           # command would run with nobody polling it.
-          commands = shell_targets.group_by { |target| windows_target?(target) }.values.map do |platform_targets|
+          commands = shell_targets.group_by { |target| windows_target?(target) }.values.filter_map do |platform_targets|
             first_target = platform_targets.first
             platform_command = command
             platform_command = "sh -c #{Shellwords.shellescape(command)}" if env_vars&.any? && needs_shell && !windows_target?(first_target)
-            [platform_targets, prepend_env_vars(first_target, platform_command, env_vars, 'run_command env_vars')]
+            platform_command = prepend_env_vars(first_target, platform_command, env_vars, 'run_command env_vars')
+            start_length = shell_agent_command(first_target, platform_command).length
+            next [platform_targets, platform_command] if start_length <= start_limit
+
+            # The client library would refuse the start with an error that
+            # names neither this length nor a way out.
+            error = error_output(
+              "The command is #{start_length} characters long as the shell agent receives it" \
+              "#{', encoded for powershell.exe' if windows_target?(first_target)}, and the shell agent accepts " \
+              "#{start_limit}. Run it as a script instead.",
+              'bolt/choria-command-too-long'
+            )
+            results += emit_results(platform_targets.to_h { |target| [target, error] }, **result_opts, &recorder)
+            nil
           end
           results + start_and_poll(commands, timeout, result_opts, &recorder)
         end

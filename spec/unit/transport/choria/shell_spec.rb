@@ -319,6 +319,53 @@ describe Bolt::Transport::Choria do
       end
     end
 
+    describe 'the length limit of the start action' do
+      it 'fails a POSIX target whose command is 1 character too long with both lengths and starts nothing' do
+        stub_agents(target, %w[rpcutil shell])
+        expect(mock_rpc_client).not_to receive(:start)
+
+        result = transport.batch_command([target], 'x' * 10_241).first
+
+        expect(result.error_hash).to include(
+          'kind' => 'bolt/choria-command-too-long',
+          'msg' => 'The command is 10241 characters long as the shell agent receives it, and the shell agent accepts 10240. ' \
+                   'Run it as a script instead.'
+        )
+      end
+
+      it 'starts a command of exactly the length that the start action accepts' do
+        stub_agents(target, %w[rpcutil shell])
+        command = 'x' * 10_240
+        starts = record_shell_starts('node1.example.com' => 'h1')
+        stub_shell_list({ target => { handle: 'h1' } })
+        stub_shell_status({ target => { handle: 'h1', stdout: 'ok' } })
+
+        result = transport.batch_command([target], command).first
+
+        expect(result.value['stdout']).to eq('ok')
+        expect(starts).to eq([[command, ['node1.example.com']]])
+      end
+
+      it 'fails a Windows target by the length of its encoded command and starts the command on a POSIX target' do
+        stub_agents(target, %w[rpcutil shell])
+        stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+        command = 'x' * 4_000
+        starts = record_shell_starts('node1.example.com' => 'h1')
+        stub_shell_list({ target => { handle: 'h1' } })
+        stub_shell_status({ target => { handle: 'h1', stdout: 'posix' } })
+
+        results = transport.batch_command([target2, target], command)
+
+        expect(results.find { |result| result.target == target2 }.error_hash).to include(
+          'kind' => 'bolt/choria-command-too-long',
+          'msg' => "The command is #{transport.powershell_cmd(command).length} characters long as the shell agent receives it, " \
+                   'encoded for powershell.exe, and the shell agent accepts 10240. Run it as a script instead.'
+        )
+        expect(results.find { |result| result.target == target }.value['stdout']).to eq('posix')
+        expect(starts).to eq([[command, ['node1.example.com']]])
+      end
+    end
+
     describe 'env_vars' do
       before(:each) do
         stub_agents(target, %w[rpcutil shell])
