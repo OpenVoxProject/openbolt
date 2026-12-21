@@ -445,8 +445,9 @@ Verify removal:
 choria rpc rpcutil agent_inventory -I nodeA.example.com
 ```
 
-OpenBolt caches agent lists per target for the transport's lifetime, so start a
-fresh `bolt` command after changing agents (don't re-run within the same plan).
+OpenBolt keeps the agent list of a target for the transport's lifetime and asks
+again only a target that lacks the agent an operation needs, so start a fresh
+`bolt` command after removing agents (do not re-run within the same plan).
 
 ## Test cases
 
@@ -980,8 +981,9 @@ Use a non-root user with a Puppet CA-signed certificate. See "Choria client
 configuration" above.
 
 **Agent cache shows stale data:**
-OpenBolt caches agent lists per target for the transport's lifetime. Start a fresh
-`bolt` command after installing or removing agents.
+OpenBolt keeps the agent list of a target for the transport's lifetime and asks
+again only a target that lacks the agent an operation needs. Start a fresh
+`bolt` command after removing agents.
 
 ## Test matrix summary
 

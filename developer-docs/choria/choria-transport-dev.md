@@ -109,6 +109,12 @@ identity. Each entry stores `{ agents: [...], os: 'redhat'|'windows'|... }`.
 The cache lives for the transport instance's lifetime. Non-responding targets
 are not cached (intentional, to allow retry on transient failures).
 
+Each operation sends `rpcutil.agent_inventory` again to every target that is
+not known to have the agent it needs, so an agent that a plan installs counts
+from the next operation on. The new agent list is merged into the target's
+entry, which keeps the platform, and a target that was asked again and did
+not answer reports the failed discovery.
+
 Agent versions are checked against `AGENT_MIN_VERSIONS` (e.g., shell >= 1.2.1).
 Agents below the minimum are excluded from the cache and logged as warnings.
 
@@ -156,10 +162,22 @@ The tmpdir is created with `mkdir -m 700`, without `-p`, so a node without
 that directory fails with `Could not make tmpdir`, like it does with the SSH
 transport.
 
+A `tmpdir` option that is missing or not an absolute path fails each target
+of a script or a shell-path task before the first shell agent call. A
+recursive removal is built only for a tmpdir that the transport built, which
+is the tmpdir base joined with one generated `bolt-choria-` name
+(`transport_tmpdir?`), and a job directory removal only for handles that are
+UUIDs. Both builders raise for anything else, and `join_path` raises for a
+nil or empty part.
+
 A preparation command that exits non-zero on a node is reported as the file
 error the other transports report for that step. It has kind
 `puppetlabs.tasks/task_file_error` and a message that starts with `Could not`,
 for example `Could not make file '/tmp/bolt-choria-abc/script.sh' executable`.
+
+A shell agent job that exits with 126 on a POSIX node, which usually means a
+tmpdir mounted `noexec`, gets the noexec hint in its stderr, like it does
+with the SSH transport.
 
 ## Threading Model
 
@@ -342,17 +360,15 @@ targets and `.sh` for POSIX, supporting mixed-platform batches.
 
 Inside a batch, the shell path builds commands, scripts, and tasks for each
 platform (POSIX or Windows). Every platform is built, and its files are
-staged, before the first start, and one polling loop covers all platforms. A
-platform that started before the next one was built or staged would run with
-nobody polling it if that step raised.
+staged, before the first start. `start_and_poll` then starts the jobs of all
+platforms and polls them in one loop. A platform that started before the
+next one was built or staged would run with nobody polling it if that step
+raised.
 
-**Known gap (Phase 5):** `batch_script` does not handle `options[:pwsh_params]`
-(PowerShell named parameter splatting for `.ps1` scripts). This option is only
-reachable from the `run_script` plan function and YAML plan `script` steps,
-which are not yet supported. When plan support is added, `batch_script` will
-need a branch that builds a PowerShell splatting command (similar to
-`Bolt::Shell::Powershell::Snippets.ps_task`) instead of passing positional
-arguments.
+`batch_script` gives a `.ps1` script on a Windows target the `pwsh_params` of
+`run_script` as named parameters, through the same snippets as a task with
+the `powershell` input method (`powershell_params_command`), with Sensitive
+values unwrapped. Any other target or script gets the positional arguments.
 
 ## Key Function Deep Dives
 
@@ -412,6 +428,9 @@ The shell polling loop is the heart of asynchronous command execution:
    handle of its call, so smaller calls keep each reply small.
 2. Returns `{ target => output_hash }` with stdout, stderr, exitcode
 
+The result of a command or script gets `merged_output` as stdout followed by
+stderr, since the agent returns the two separately.
+
 Output is fetched immediately when targets complete, not deferred to after the
 loop. This means completed targets have their results retrieved promptly.
 
@@ -446,7 +465,8 @@ The common setup pattern used by every batch method. Combines five steps into
 one call:
 
 1. `configure_client(target)` for one-time MCollective setup
-2. `discover_agents(targets)` for agent detection (cached after first call)
+2. `discover_agents` for the targets that are not known to have the agent
+   (see Agent Discovery and Caching)
 3. Partition targets by agent availability using `has_agent?`
 4. Refuse each target that has the agent, is not a Windows target, and whose
    user is set and is not exactly `root`
@@ -709,8 +729,9 @@ targets.
   polling, 5,000 shell targets create significant polling overhead. The
   bolt_tasks path is preferred for large deployments.
 - **Agent discovery for offline nodes:** Non-responding targets are not cached
-  (to allow retry), so each operation re-queries offline nodes. At 10,000
-  targets with many offline, this adds discovery overhead.
+  (to allow retry), so each operation re-queries offline nodes, and it asks a
+  node without the agent it needs again too. At 10,000 targets with many of
+  them, this adds discovery overhead.
 - **Per-target options in batches:** Targets whose option values differ go
   into separate batches (see Batching Model), up to one batch per target
   when every target has its own values. Each batch makes its own RPC calls,
@@ -722,8 +743,11 @@ targets.
   targets and 2,000 on Windows, where the PowerShell wrapper re-encodes the
   command as UTF-16 base64, and a larger file takes 1 call per chunk.
   `run_command` sends its command and env vars in `shell.start`, so the limit
-  still bounds them, and the shell agent's DDL validation refuses a command
-  over it.
+  still bounds them. The transport measures the command as the agent receives
+  it (`shell_agent_command`), which on Windows is the `powershell.exe` call
+  that contains it. The targets of a platform whose command is longer than
+  the limit fail before anything starts, with kind
+  `bolt/choria-command-too-long`.
 - **One publish per target:** the client publishes every request once per
   target, so a chunk to 1,000 targets leaves the controller 1,000 times.
   Uploads to a large fleet are bounded by the controller's connection to the
