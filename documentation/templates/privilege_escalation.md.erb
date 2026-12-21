@@ -16,9 +16,19 @@ that user, and how to run commands as that user.
 
 OpenBolt will only use the `run-as` user if:
 
-* The target shell is Bash
-* The transport is Local or SSH
+* The transport is Choria, Docker, Jail, LXD, Local, Podman, or SSH
+* The target shell is Bash, or the target uses the Choria transport and is not
+  a Windows target
 * The configured `run-as` user is different than the connecting `user`
+
+The Choria transport has no connecting user. Its agents run as the Choria
+server's user, root, so sudo needs no password, and the transport has no
+`sudo-password` option. Commands, scripts, file transfers, and tasks run as
+the `run-as` user, whether a task runs through the shell agent or through the
+bolt_tasks agent. The bolt_tasks agent of choria-mcorpc-support 2.28.0 starts
+a task only for a `run-as` user that can enter the agent's spool directory,
+which belongs to root and root's group. For other users, set `task-agent` to
+`shell` with that version. An apply block runs as root with a warning.
 
 
 ### Escalating privilege must be generalized
