@@ -273,7 +273,8 @@ describe Bolt::Transport::Choria do
       expect(results.length).to eq(1)
       expect(results.first.ok?).to be false
       expect(results.first.error_hash['kind']).to eq('bolt/choria-command-timeout')
-      expect(results.first.error_hash['msg']).to match(/timed out/)
+      expect(results.first.error_hash['msg']).to eq('Command timed out after 1 seconds on choria://node1.example.com. ' \
+                                                    'The shell agent cannot always stop a command, so it may still be running.')
     end
 
     describe 'Windows targets' do
@@ -2067,6 +2068,43 @@ describe Bolt::Transport::Choria do
         'Failed to kill process on choria://node1.example.com: shell.kill failed on ' \
         'choria://node1.example.com: NATS timeout on kill'
       )
+    end
+  end
+
+  describe 'the timeout error of a job that starts from a run file' do
+    include_context 'choria script file stubs'
+
+    let(:still_running) do
+      'Command timed out after 1 seconds on choria://node1.example.com. ' \
+        'The shell agent cannot always stop a command, so it may still be running.'
+    end
+
+    # The job keeps running, and the clock passes the deadline after the second poll
+    before(:each) do
+      stub_agents([target], %w[rpcutil shell])
+      record_shell_runs
+      stub_shell_start
+      stub_shell_list(status: 'running')
+      stub_shell_kill
+      allow(Process).to receive(:clock_gettime).and_return(0, 0, 100)
+    end
+
+    it 'gives a script that runs past command-timeout the timeout error' do
+      inventory.set_config(target, %w[choria command-timeout], 1)
+
+      result = transport.batch_script([target], script_path, []).first
+
+      expect(result.error_hash).to include('kind' => 'bolt/choria-command-timeout', 'msg' => still_running)
+    end
+
+    it 'gives a task through the shell agent that runs past task-timeout the timeout error' do
+      inventory.set_config(target, %w[choria task-agent], 'shell')
+      inventory.set_config(target, %w[choria task-timeout], 1)
+      allow(File).to receive(:binread).with(task_executable).and_return(task_content)
+
+      result = transport.batch_task([target], task, {}).first
+
+      expect(result.error_hash).to include('kind' => 'bolt/choria-command-timeout', 'msg' => still_running)
     end
   end
 

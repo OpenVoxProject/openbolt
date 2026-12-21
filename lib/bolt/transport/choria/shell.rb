@@ -596,8 +596,12 @@ module Bolt
         unless poll_result[:remaining].empty?
           kill_timed_out_processes(poll_result[:remaining])
           poll_result[:remaining].each_key do |target|
+            # The kill is a TERM to 1 process. When that process is a shell or
+            # sudo in front of the command, the command does not always get
+            # the TERM.
             remaining_errors[target] = error_output(
-              "Command timed out after #{timeout} seconds on #{target.safe_name}",
+              "Command timed out after #{timeout} seconds on #{target.safe_name}. " \
+              'The shell agent cannot always stop a command, so it may still be running.',
               'bolt/choria-command-timeout'
             )
           end
