@@ -25,6 +25,8 @@ describe Bolt::Transport::Choria do
       inventory
     )
   end
+  # A .ps1 task whose metadata sets no input method
+  let(:ps1_task) { Bolt::Task.new('mymod::pstask', {}, [{ 'name' => 'pstask.ps1', 'path' => '/path/to/pstask.ps1' }]) }
 
   describe '#configure_client mcollective-certname' do
     before(:each) do
@@ -90,6 +92,29 @@ describe Bolt::Transport::Choria do
       expect {
         transport.select_implementation(target, linux_only_task)
       }.to raise_error(Bolt::Error, /No suitable implementation/)
+    end
+
+    it 'gives a .ps1 implementation without an input method both on a Linux target' do
+      stub_agents(target, %w[rpcutil shell], os_family: 'RedHat')
+      transport.discover_agents([target])
+
+      expect(transport.select_implementation(target, ps1_task)['input_method']).to eq('both')
+    end
+
+    it 'keeps the input method that the metadata of a .ps1 task sets on a Windows target' do
+      stub_agents(target, %w[rpcutil shell], os_family: 'windows')
+      transport.discover_agents([target])
+      stdin_task = Bolt::Task.new('mymod::pstask', { 'input_method' => 'stdin' }, ps1_task.files)
+
+      expect(transport.select_implementation(target, stdin_task)['input_method']).to eq('stdin')
+    end
+
+    it 'gives an implementation that is not a .ps1 and has no input method both on a Windows target' do
+      stub_agents(target, %w[rpcutil shell], os_family: 'windows')
+      transport.discover_agents([target])
+      ruby_task = Bolt::Task.new('mymod::rubytask', {}, [{ 'name' => 'rubytask.rb', 'path' => '/path/to/rubytask.rb' }])
+
+      expect(transport.select_implementation(target, ruby_task)['input_method']).to eq('both')
     end
   end
 
@@ -210,6 +235,93 @@ describe Bolt::Transport::Choria do
       batches = transport.batches([target, hostless, target2])
       expect(batches).to contain_exactly([target, target2], [hostless])
     end
+
+    it 'gives a target whose option is invalid a batch of its own, also when it comes first' do
+      inventory.set_config(target2, %w[choria task-agent], 'bogus')
+
+      expect(transport.batches([target, target2])).to contain_exactly([target], [target2])
+      expect(transport.batches([target2, target])).to contain_exactly([target], [target2])
+    end
+
+    it 'returns the validation error of a target whose option is invalid as its result from Bolt::Executor#run_command, ' \
+       'and runs the command on the other target' do
+      inventory.set_config(target2, %w[choria task-agent], 'bogus')
+      stub_agents(target, %w[rpcutil shell])
+      stub_shell_start
+      stub_shell_list
+      stub_shell_status(stdout: 'node1')
+      executor = Bolt::Executor.new
+      executor.transports['choria'] = Concurrent::Delay.new { transport }
+
+      [[target, target2], [target2, target]].each do |targets|
+        results = executor.run_command(targets, 'hostname')
+
+        expect(results.map(&:target)).to contain_exactly(target, target2)
+        expect(results.find(target.name).value).to include('stdout' => 'node1', 'exit_code' => 0)
+        expect(results.find(target2.name).error_hash).to include(
+          'kind' => 'bolt/validation-error', 'msg' => "task-agent must be one of bolt_tasks, shell, got 'bogus'"
+        )
+      end
+    end
+
+    it 'puts targets of 1 collective into separate batches when they differ in an option a batch reads from its first target' do
+      values = { 'apply-timeout' => 10, 'broker-timeout' => 10, 'cleanup' => false, 'command-timeout' => 10,
+                 'file-transfer-timeout' => 10, 'interpreters' => { '.rb' => '/usr/bin/ruby' }, 'message-data-size' => 10,
+                 'puppet-environment' => 'staging', 'rpc-timeout' => 10, 'task-agent' => 'shell', 'task-timeout' => 10,
+                 'tmpdir' => '/var/tmp', 'upload-batch-size' => 10 }
+
+      values.each do |option, value|
+        other = inventory.get_target("choria://#{option}.example.com")
+        inventory.set_config(other, ['choria', option], value)
+
+        expect(transport.batches([target, other])).to eq([[target], [other]]), option
+      end
+    end
+
+    it 'keeps targets in 1 batch when they differ only in options that are read for each target' do
+      inventory.set_config(target, %w[choria command-timeout], 10)
+      inventory.set_config(target2, %w[choria command-timeout], 10)
+      inventory.set_config(target2, %w[choria run-as], 'root')
+      inventory.set_config(target, %w[choria host], 'a.example.com')
+      inventory.set_config(target2, %w[choria host], 'b.example.com')
+
+      expect(transport.batches([target, target2])).to eq([[target, target2]])
+    end
+  end
+
+  describe 'with a Choria client config that cannot be loaded' do
+    let(:config_error) do
+      { 'kind' => 'bolt/choria-config-not-found', 'msg' => 'Choria config file not found or not readable: /missing/client.conf' }
+    end
+
+    before(:each) do
+      inventory.set_config(target, %w[choria config-file], '/missing/client.conf')
+      inventory.set_config(target2, %w[choria config-file], '/missing/client.conf')
+    end
+
+    it 'gives every target of a command the config error as its result and a node_result' do
+      events = []
+
+      results = transport.batch_command([target, target2], 'hostname', {}) { |event| events << event }
+
+      expect(results.map(&:target)).to contain_exactly(target, target2)
+      expect(results.map(&:error_hash)).to all(include(config_error))
+      expect(events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }).to contain_exactly(target, target2)
+    end
+
+    it 'returns the config error of every target from Bolt::Executor#run_command instead of raising it' do
+      executor = Bolt::Executor.new
+      executor.transports['choria'] = Concurrent::Delay.new { transport }
+
+      results = executor.run_command([target, target2], 'hostname')
+
+      expect(results.map(&:target)).to contain_exactly(target, target2)
+      expect(results.map(&:error_hash)).to all(include(config_error))
+    end
+
+    it 'gives a target without a host a batch of its own, apart from the 1 batch of the other targets' do
+      expect(transport.batches([target, hostless, target2])).to contain_exactly([target, target2], [hostless])
+    end
   end
 
   describe '#batch_task' do
@@ -255,6 +367,17 @@ describe Bolt::Transport::Choria do
           result = transport.batch_task([target], task, {}, { run_as: 'deploy' }).first
 
           expect(result.error_hash).to include(run_as_error(target, 'deploy'))
+        end
+
+        it 'starts a .ps1 task without an input method with the powershell input method on a Windows target' do
+          stub_agents(target, %w[rpcutil bolt_tasks], os_family: 'windows')
+          allow(Digest::SHA256).to receive(:file).with('/path/to/pstask.ps1').and_return(instance_double(Digest::SHA256, hexdigest: 'abc123'))
+          allow(File).to receive(:size).with('/path/to/pstask.ps1').and_return(8)
+          requests = stub_bolt_tasks_job
+
+          transport.batch_task([target], ps1_task, {})
+
+          expect(requests.find { |request| request[:action] == :run_no_wait }).to include(input_method: 'powershell')
         end
       end
 
@@ -308,6 +431,27 @@ describe Bolt::Transport::Choria do
           expect(JSON.parse(Base64.decode64(run_file[/FromBase64String\('([^']*)'\)/, 1]))).to eq('name' => 'value')
         end
 
+        it 'passes a .ps1 task without an input method its arguments as named parameters on a Windows target via the shell agent' do
+          stub_agents(target, %w[rpcutil shell], os_family: 'windows')
+          inventory.set_config(target, %w[choria task-agent], 'shell')
+          allow(File).to receive(:binread).with('/path/to/pstask.ps1').and_return('param($name) Write-Output $name')
+          run_commands = []
+          allow(mock_rpc_client).to receive(:run) do |args|
+            run_commands << args[:command]
+            [make_shell_run_result(target)]
+          end
+          allow(mock_rpc_client).to receive_messages(
+            start: [make_shell_start_result(target, handle: 'h1')],
+            list: [make_shell_list_result(target, 'h1')],
+            statuses: [make_shell_statuses_result(target, 'h1', stdout: '{"result":"ok"}')]
+          )
+
+          transport.batch_task([target], ps1_task, { 'name' => 'value' })
+
+          expect(uploaded_files(run_commands)['C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'])
+            .to include('& "C:\Windows\Temp\bolt-choria-test-uuid\pstask.ps1" @taskArgs')
+        end
+
         it 'returns error when forced agent is not available on target' do
           stub_agents(target, %w[rpcutil bolt_tasks])
           inventory.set_config(target, %w[choria task-agent], 'shell')
@@ -328,13 +472,13 @@ describe Bolt::Transport::Choria do
           expect(result.error_hash).to include(run_as_error(target, 'deploy'))
         end
 
-        it 'raises for invalid forced agent value' do
+        it 'reports an invalid forced agent value as the result of the target' do
           stub_agents(target, %w[rpcutil bolt_tasks shell invalid_agent])
           inventory.set_config(target, %w[choria task-agent], 'invalid_agent')
 
-          expect {
-            transport.batch_task([target], task, {})
-          }.to raise_error(Bolt::ValidationError, /task-agent must be/)
+          result = transport.batch_task([target], task, {}).first
+
+          expect(result.error_hash).to include('kind' => 'bolt/validation-error', 'msg' => /task-agent must be/)
         end
       end
     end

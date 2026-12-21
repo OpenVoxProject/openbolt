@@ -198,6 +198,25 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
       expect(results.to_h { |result| [result.target.host, result.value] })
         .to eq('node1.example.com' => { 'result' => 'ok' }, 'node2.example.com' => { 'result' => 'ok' })
     end
+
+    it 'sends no request and gives every target the error when a file of a later implementation has a refused name' do
+      traversal = 'mymod/files/../secret'
+      task = Bolt::Task.new(
+        'mymod::crosstask',
+        { 'input_method' => 'both', 'implementations' => [
+          { 'name' => 'crosstask.sh', 'requirements' => ['shell'] },
+          { 'name' => 'crosstask.ps1', 'requirements' => ['powershell'], 'files' => [traversal] }
+        ] },
+        cross_platform_task.files + [{ 'name' => traversal, 'path' => '/path/to/secret' }]
+      )
+      expect(mock_rpc_client).not_to receive(:download)
+      expect(mock_rpc_client).not_to receive(:run_no_wait)
+
+      results = transport.batch_task([target, target2], task, {})
+
+      expect(results.map(&:target)).to contain_exactly(target, target2)
+      expect(results.map(&:error_hash)).to all(include('kind' => 'bolt/path-traversal'))
+    end
   end
 
   describe '#download_and_start_task' do

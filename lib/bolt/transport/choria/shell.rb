@@ -29,9 +29,9 @@ module Bolt
       POSIX_UPLOAD_CHUNK_BYTES = 6_000
       WINDOWS_UPLOAD_CHUNK_BYTES = 2_000
 
-      # Run a command on targets via the shell agent. Assumes all targets in
-      # the batch are the same platform (POSIX or Windows). Mixed-platform
-      # batches use the first capable target's platform for command syntax.
+      # Run a command on targets via the shell agent. The targets of each
+      # platform (POSIX or Windows) get the command in the syntax of that
+      # platform, and the commands of all platforms are polled together.
       #
       # @param targets [Array<Bolt::Target>] Targets in a single collective batch
       # @param command [String] Shell command to execute
@@ -41,36 +41,47 @@ module Bolt
       # @return [Array<Bolt::Result>] Results for all targets
       def batch_command(targets, command, options = {}, position = [], &callback)
         result_opts = { action: 'command', name: command, position: position }
-        shell_targets, results = prepare_targets(targets, 'shell', result_opts, run_as: options[:run_as], &callback)
-        return results if shell_targets.empty?
+        with_batch_results(targets, result_opts, callback) do |recorder|
+          shell_targets, results = prepare_targets(targets, 'shell', result_opts, run_as: options[:run_as], &recorder)
+          next results if shell_targets.empty?
 
-        logger.debug { "Running command via shell agent on #{target_count(shell_targets)}" }
+          logger.debug { "Running command via shell agent on #{target_count(shell_targets)}" }
 
-        first_target = shell_targets.first
-        timeout = first_target.options['command-timeout']
-        env_vars = options[:env_vars]
-        # The agent's shell expands the command before /usr/bin/env sets the
-        # variables, so on POSIX a command with shell metacharacters runs in a
-        # shell of its own that sees them, like it does with the SSH
-        # transport. The characters are the ones Ruby's Process.spawn runs a
-        # command through a shell for, with the backtick as \x60. A command
-        # without any has nothing for a shell to expand, so it runs straight
-        # from /usr/bin/env and shell.kill still reaches it
-        needs_shell = command.match?(/[*?{}\[\]<>()~&|\\$;'\x60"\n#]/)
-        command = "sh -c #{Shellwords.shellescape(command)}" if env_vars&.any? && needs_shell && !windows_target?(first_target)
-        command = prepend_env_vars(first_target, command, env_vars, 'run_command env_vars')
+          timeout = shell_targets.first.options['command-timeout']
+          env_vars = options[:env_vars]
+          # The agent's shell expands the command before /usr/bin/env sets the
+          # variables, so on POSIX a command with shell metacharacters runs in a
+          # shell of its own that sees them, like it does with the SSH
+          # transport. The characters are the ones Ruby's Process.spawn runs a
+          # command through a shell for, with the backtick as \x60. A command
+          # without any has nothing for a shell to expand, so it runs straight
+          # from /usr/bin/env and shell.kill still reaches it
+          needs_shell = command.match?(/[*?{}\[\]<>()~&|\\$;'\x60"\n#]/)
 
-        pending, start_failures = shell_start(shell_targets, command)
-        results += emit_results(start_failures, **result_opts, &callback)
-        results += emit_results(wait_for_shell_results(pending, timeout), **result_opts, &callback)
+          # Every platform's command is built before the first start. If a later
+          # platform's command raised after an earlier one had started, that
+          # command would run with nobody polling it.
+          commands = shell_targets.group_by { |target| windows_target?(target) }.values.map do |platform_targets|
+            first_target = platform_targets.first
+            platform_command = command
+            platform_command = "sh -c #{Shellwords.shellescape(command)}" if env_vars&.any? && needs_shell && !windows_target?(first_target)
+            [platform_targets, prepend_env_vars(first_target, platform_command, env_vars, 'run_command env_vars')]
+          end
 
-        results
+          pending = {}
+          commands.each do |platform_targets, platform_command|
+            started, start_failures = shell_start(platform_targets, platform_command)
+            results += emit_results(start_failures, **result_opts, &recorder)
+            pending.merge!(started)
+          end
+          results + emit_results(wait_for_shell_results(pending, timeout), **result_opts, &recorder)
+        end
       end
 
-      # Run a script on targets via the shell agent. Assumes all targets in
-      # the batch are the same platform (POSIX or Windows). Mixed-platform
-      # batches use the first capable target's platform for infrastructure
-      # commands (mkdir, upload, chmod, cleanup).
+      # Run a script on targets via the shell agent. The targets of each
+      # platform (POSIX or Windows) get a tmpdir, paths, and commands in the
+      # syntax of that platform, and the scripts of all platforms are polled
+      # together.
       #
       # @param targets [Array<Bolt::Target>] Targets in a single collective batch
       # @param script [String] Local path to the script file
@@ -81,59 +92,96 @@ module Bolt
       # @return [Array<Bolt::Result>] Results for all targets
       def batch_script(targets, script, arguments, options = {}, position = [], &callback)
         result_opts = { action: 'script', name: script, position: position }
-        shell_targets, results = prepare_targets(targets, 'shell', result_opts, run_as: options[:run_as], &callback)
-        return results if shell_targets.empty?
+        with_batch_results(targets, result_opts, callback) do |recorder|
+          shell_targets, results = prepare_targets(targets, 'shell', result_opts, run_as: options[:run_as], &recorder)
+          next results if shell_targets.empty?
 
-        logger.debug { "Running script via shell agent on #{target_count(shell_targets)}" }
+          tmpdir_results = tmpdir_errors(shell_targets, result_opts, &recorder)
+          next results + tmpdir_results if tmpdir_results.any?
 
-        first_target = shell_targets.first
-        arguments = unwrap_sensitive_args(arguments)
-        timeout = first_target.options['command-timeout']
-        tmpdir = generate_tmpdir_path(first_target)
-        remote_path = join_path(first_target, tmpdir, File.basename(script))
-        run_file = run_file_path(first_target, tmpdir)
+          logger.debug { "Running script via shell agent on #{target_count(shell_targets)}" }
 
-        # Built before the first shell agent call, so a rejected env var name
-        # fails before the script reaches the nodes
-        interpreter = select_interpreter(script, first_target.options['interpreters']) if options[:script_interpreter]
-        cmd_parts = [executable_command(first_target, remote_path, interpreter)]
-        cmd_parts += arguments.map { |arg| escape_arg(first_target, arg) }
-        command = prepend_env_vars(first_target, cmd_parts.join(' '), options[:env_vars], 'run_script env_vars')
+          arguments = unwrap_sensitive_args(arguments)
+          timeout = shell_targets.first.options['command-timeout']
+          interpreter = select_interpreter(script, shell_targets.first.options['interpreters']) if options[:script_interpreter]
 
-        script_content = File.binread(script)
-
-        begin
-          active_targets = shell_targets
-
-          # Create a temp directory with restricted permissions
-          failures = shell_run(active_targets, make_tmpdir_command(first_target, tmpdir), description: "make tmpdir #{tmpdir}")
-          results += emit_results(failures, **result_opts, &callback)
-          active_targets -= failures.keys
-
-          # Upload the script file and make it executable
-          if active_targets.any?
-            active_targets, stage_results = stage_executable(active_targets, first_target, script_content,
-                                                             remote_path, result_opts, &callback)
-            results += stage_results
+          # Every platform's paths and command are built before the first shell
+          # agent call, so a rejected env var name fails before the script
+          # reaches the nodes
+          platforms = shell_targets.group_by { |target| windows_target?(target) }.values.map do |platform_targets|
+            first_target = platform_targets.first
+            tmpdir = generate_tmpdir_path(first_target)
+            remote_path = join_path(first_target, tmpdir, File.basename(script))
+            cmd_parts = [executable_command(first_target, remote_path, interpreter)]
+            cmd_parts += arguments.map { |arg| escape_arg(first_target, arg) }
+            command = prepend_env_vars(first_target, cmd_parts.join(' '), options[:env_vars], 'run_script env_vars')
+            [platform_targets, tmpdir, remote_path, command]
           end
 
-          if active_targets.any?
-            active_targets, run_file_results = stage_run_file(active_targets, first_target, command, run_file,
-                                                              result_opts, &callback)
-            results += run_file_results
+          script_content = File.binread(script)
+
+          begin
+            # Every platform is staged before the first start, like in
+            # run_task_via_shell. If a platform started before the next one was
+            # staged, its script would run during that staging, and the command
+            # timeout, which starts with the polling, would give it that much
+            # more time.
+            staged = platforms.map do |platform_targets, tmpdir, remote_path, command|
+              active_targets = platform_targets
+              first_target = platform_targets.first
+              run_file = run_file_path(first_target, tmpdir)
+
+              # Create a temp directory with restricted permissions
+              failures = shell_run(active_targets, make_tmpdir_command(first_target, tmpdir), description: "make tmpdir #{tmpdir}")
+              results += emit_results(failures, **result_opts, &recorder)
+              active_targets -= failures.keys
+
+              # Upload the script file and make it executable
+              if active_targets.any?
+                active_targets, stage_results = stage_executable(active_targets, script_content, remote_path,
+                                                                 result_opts, &recorder)
+                results += stage_results
+              end
+
+              if active_targets.any?
+                active_targets, run_file_results = stage_run_file(active_targets, command, run_file, result_opts, &recorder)
+                results += run_file_results
+              end
+
+              [active_targets, run_file]
+            end
+
+            # Execute the scripts asynchronously and poll every platform in one loop
+            pending = {}
+            staged.each do |active_targets, run_file|
+              next if active_targets.empty?
+
+              started, start_failures = shell_start(active_targets, run_file_command(active_targets.first, run_file))
+              results += emit_results(start_failures, **result_opts, &recorder)
+              pending.merge!(started)
+            end
+            results += emit_results(wait_for_shell_results(pending, timeout), **result_opts, &recorder)
+          ensure
+            platforms.each { |platform_targets, tmpdir| cleanup_tmpdir(platform_targets, tmpdir) }
           end
 
-          # Execute the script asynchronously and poll for completion
-          if active_targets.any?
-            pending, start_failures = shell_start(active_targets, run_file_command(first_target, run_file))
-            results += emit_results(start_failures, **result_opts, &callback)
-            results += emit_results(wait_for_shell_results(pending, timeout), **result_opts, &callback)
-          end
-        ensure
-          cleanup_tmpdir(shell_targets, tmpdir)
+          results
         end
+      end
 
-        results
+      # Error results for the targets when the tmpdir option of their batch,
+      # which every target of a batch shares, is not an absolute path.
+      #
+      # @param targets [Array<Bolt::Target>] The capable targets of one batch
+      # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
+      # @param callback [Proc] Called with :node_result events
+      # @return [Array<Bolt::Result>] An error result for each target, empty when the tmpdir is absolute
+      def tmpdir_errors(targets, result_opts, &callback)
+        tmpdir = targets.first.options['tmpdir']
+        return [] if tmpdir.nil? || absolute_path?(tmpdir)
+
+        error = error_output("Choria tmpdir must be an absolute path, got '#{tmpdir}'", 'bolt/validation-error')
+        emit_results(targets.to_h { |target| [target, error] }, **result_opts, &callback)
       end
 
       # Generate a unique remote tmpdir path for batch operations.
@@ -149,7 +197,7 @@ module Bolt
       # Clean up a remote tmpdir on targets, logging per-target failures.
       # Used in ensure blocks after batch_script and batch_task_shell.
       #
-      # @param targets [Array<Bolt::Target>] Targets to clean up on
+      # @param targets [Array<Bolt::Target>] Targets of one platform to clean up on
       # @param tmpdir [String] Absolute path to the temporary directory to remove
       def cleanup_tmpdir(targets, tmpdir)
         unless targets.first.options['cleanup']
@@ -174,9 +222,10 @@ module Bolt
         end
       end
 
-      # Run a task via the shell agent. Groups targets by implementation to
-      # support mixed-platform batches. Starts all groups before polling so
-      # tasks execute concurrently on nodes across implementations.
+      # Run a task via the shell agent. Groups targets by implementation and
+      # each implementation's targets by platform to support mixed-platform
+      # batches. Starts all groups before polling so tasks execute
+      # concurrently on nodes across groups.
       #
       # @param targets [Array<Bolt::Target>] Targets that have the shell agent
       # @param task [Bolt::Task] Task to execute
@@ -186,12 +235,16 @@ module Bolt
       # @return [Array<Bolt::Result>] Results for all targets
       def run_task_via_shell(targets, task, arguments_by_target, result_opts, &callback)
         logger.debug { "Running task #{task.name} via shell agent on #{target_count(targets)}" }
+        tmpdir_results = tmpdir_errors(targets, result_opts, &callback)
+        return tmpdir_results if tmpdir_results.any?
+
         groups, results = group_by_implementation(targets, task, result_opts, &callback)
         all_pending = {}
         cleanup_entries = []
 
-        # Each implementation group gets its own tmpdir because different
-        # platforms need different base paths (e.g., /tmp vs C:\Windows\Temp).
+        # Each platform of an implementation gets its own tmpdir, paths, and
+        # commands, because the platforms need different base paths (e.g.,
+        # /tmp vs C:\Windows\Temp) and command syntax.
         begin
           # Every implementation must be uploaded, every command built, and
           # every run file staged before the first start. Reading a task file
@@ -199,17 +252,19 @@ module Bolt
           # that cannot be an environment variable. If a later implementation
           # raised after an earlier one started, those tasks would run with
           # nobody polling them while the ensure removes the tmpdirs.
-          uploads = groups.map do |implementation, impl_targets|
-            tmpdir = generate_tmpdir_path(impl_targets.first)
-            cleanup_entries << { targets: impl_targets, tmpdir: tmpdir }
-            ready_targets, upload_results = upload_task(impl_targets, task, implementation, tmpdir, arguments_by_target,
-                                                        result_opts, &callback)
-            results += upload_results
-            [ready_targets, tmpdir]
+          uploads = groups.flat_map do |implementation, impl_targets|
+            impl_targets.group_by { |target| windows_target?(target) }.values.map do |platform_targets|
+              tmpdir = generate_tmpdir_path(platform_targets.first)
+              cleanup_entries << { targets: platform_targets, tmpdir: tmpdir }
+              ready_targets, upload_results = upload_task(platform_targets, task, implementation, tmpdir, arguments_by_target,
+                                                          result_opts, &callback)
+              results += upload_results
+              [ready_targets, tmpdir]
+            end
           end
 
           # Each node runs the run file it was given, so one start reaches
-          # every target of an implementation
+          # every target of a platform of an implementation
           uploads.each do |ready_targets, tmpdir|
             next if ready_targets.empty?
 
@@ -231,12 +286,12 @@ module Bolt
         results
       end
 
-      # Upload task files for one implementation group, build the command of
-      # each group of targets with equal arguments, and then upload each
-      # command to the run file of its targets. The task files go to all
-      # targets of the implementation. Nothing is started.
+      # Upload task files for the targets of one platform that share an
+      # implementation, build the command of each group of targets with
+      # equal arguments, and then upload each command to the run file of its
+      # targets. The task files go to all of the targets. Nothing is started.
       #
-      # @param targets [Array<Bolt::Target>] Targets sharing the same implementation
+      # @param targets [Array<Bolt::Target>] Targets of one platform sharing the same implementation
       # @param task [Bolt::Task] Task being executed
       # @param implementation [Hash] Task implementation with 'path', 'name', 'input_method', 'files' keys
       # @param tmpdir [String] Remote tmpdir path to create, which the caller cleans up
@@ -296,8 +351,8 @@ module Bolt
         # Upload the main task executable and make it executable
         if active_targets.any?
           remote_task_path = join_path(first_target, task_dir, File.basename(executable))
-          active_targets, stage_results = stage_executable(active_targets, first_target, executable_content,
-                                                           remote_task_path, result_opts, &callback)
+          active_targets, stage_results = stage_executable(active_targets, executable_content, remote_task_path,
+                                                           result_opts, &callback)
           failed_results += stage_results
         end
 
@@ -310,8 +365,8 @@ module Bolt
         ready_targets = active_targets.group_by { |target| arguments_by_target[target] }.flat_map do |arguments, arguments_targets|
           arguments = arguments.merge('_installdir' => tmpdir) if extra_files.any?
           command = build_task_command(first_target, remote_task_path, arguments, input_method, first_target.options['interpreters'])
-          staged_targets, run_file_results = stage_run_file(arguments_targets, first_target, command, run_file,
-                                                            result_opts, pipeline: pipeline, &callback)
+          staged_targets, run_file_results = stage_run_file(arguments_targets, command, run_file, result_opts,
+                                                            pipeline: pipeline, &callback)
           failed_results += run_file_results
           staged_targets
         end
@@ -323,8 +378,7 @@ module Bolt
       # executable (no-op on Windows), emitting a result for each target
       # that fails a step.
       #
-      # @param targets [Array<Bolt::Target>] Targets to stage the executable on, at least 1
-      # @param first_target [Bolt::Target] Target whose platform determines the commands
+      # @param targets [Array<Bolt::Target>] Targets of one platform to stage the executable on, at least 1
       # @param content [String] Raw file content (binary-safe)
       # @param remote_path [String] Absolute path on the remote node
       # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
@@ -332,13 +386,13 @@ module Bolt
       # @return [Array] 2-element array:
       #   - [Array<Bolt::Target>] Targets that have the executable in place
       #   - [Array<Bolt::Result>] Error results for the targets that failed a step
-      def stage_executable(targets, first_target, content, remote_path, result_opts, &callback)
+      def stage_executable(targets, content, remote_path, result_opts, &callback)
         failures = upload_file_content(targets, content, remote_path)
         results = emit_results(failures, **result_opts, &callback)
         targets -= failures.keys
 
-        chmod_cmd = make_executable_command(first_target, remote_path)
-        if targets.any? && chmod_cmd
+        chmod_cmd = make_executable_command(targets.first, remote_path) if targets.any?
+        if chmod_cmd
           failures = shell_run(targets, chmod_cmd, description: "make file '#{remote_path}' executable")
           results += emit_results(failures, **result_opts, &callback)
           targets -= failures.keys
@@ -352,8 +406,7 @@ module Bolt
       # which removes its own job directory when the upload finishes, so the
       # values in it are not kept the way a shell.start command is.
       #
-      # @param targets [Array<Bolt::Target>] Targets to upload the run file to, at least 1
-      # @param first_target [Bolt::Target] Target whose platform determines the file content
+      # @param targets [Array<Bolt::Target>] Targets of one platform to upload the run file to, at least 1
       # @param command [String] The command the run file contains
       # @param run_file [String] Absolute path to the run file on the remote node
       # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
@@ -362,8 +415,8 @@ module Bolt
       # @return [Array] 2-element array:
       #   - [Array<Bolt::Target>] Targets that have the run file
       #   - [Array<Bolt::Result>] Error results for the targets that failed the upload
-      def stage_run_file(targets, first_target, command, run_file, result_opts, pipeline: false, &callback)
-        content = run_file_content(first_target, command, pipeline: pipeline)
+      def stage_run_file(targets, command, run_file, result_opts, pipeline: false, &callback)
+        content = run_file_content(targets.first, command, pipeline: pipeline)
         failures = upload_file_content(targets, content, run_file)
         [targets - failures.keys, emit_results(failures, **result_opts, &callback)]
       end
@@ -376,7 +429,7 @@ module Bolt
       # description and the command's stderr. A target that didn't answer the
       # call keeps the error of the call.
       #
-      # @param targets [Array<Bolt::Target>] Targets to run the command on
+      # @param targets [Array<Bolt::Target>] Targets of one platform to run the command on
       # @param command [String] Shell command to execute
       # @param description [String] What the command does, as the words that follow "Could not" in
       #   the error, like "make tmpdir /tmp/x". It also names the call in logs and RPC errors.
@@ -407,7 +460,7 @@ module Bolt
       # replaces the file and the rest add to it. A target that fails a
       # chunk gets no later ones.
       #
-      # @param targets [Array<Bolt::Target>] Targets to upload to
+      # @param targets [Array<Bolt::Target>] Targets of one platform to upload to
       # @param content [String] Raw file content (binary-safe)
       # @param destination [String] Absolute path on the remote node
       # @return [Hash{Bolt::Target => Hash}] Failures only; empty hash means all succeeded
@@ -434,7 +487,7 @@ module Bolt
       # Start an async command on targets via the shell.start RPC action.
       # Returns handles for polling with wait_for_shell_results.
       #
-      # @param targets [Array<Bolt::Target>] Targets to start the command on
+      # @param targets [Array<Bolt::Target>] Targets of one platform to start the command on
       # @param command [String] Shell command to execute
       # @return [Array] Two-element array:
       #   - pending [Hash] Targets mapped to { handle: uuid_string }

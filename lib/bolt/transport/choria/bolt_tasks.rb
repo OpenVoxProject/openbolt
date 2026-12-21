@@ -17,13 +17,24 @@ module Bolt
         logger.debug { "Running task #{task.name} via bolt_tasks agent on #{target_count(targets)}" }
         groups, results = group_by_implementation(targets, task, result_opts, &callback)
 
+        # The file list of every implementation is built before the first
+        # request, since building it checks the file names and reads the
+        # files. If a later implementation raised after an earlier one
+        # started, those tasks would run with nobody polling them.
+        environment = targets.first.options['puppet-environment']
+        file_specs = groups.keys.to_h do |implementation|
+          impl_files = [{ 'name' => File.basename(implementation['name']), 'path' => implementation['path'] }] +
+                       implementation['files']
+          [implementation, impl_files.map { |file| task_file_spec(file, task.module_name, environment) }.to_json]
+        end
+
         # Start all implementation groups. Each implementation gets one
         # download and one run_no_wait for each group of targets with equal
         # arguments. Tasks begin executing on nodes as soon as run_no_wait
         # returns.
         task_ids = {}
         groups.each do |implementation, impl_targets|
-          started_ids, start_results = download_and_start_task(impl_targets, task, implementation,
+          started_ids, start_results = download_and_start_task(impl_targets, task, implementation, file_specs[implementation],
                                                                arguments_by_target, result_opts, &callback)
           results += start_results
           task_ids.merge!(started_ids)
@@ -43,18 +54,16 @@ module Bolt
       # @param targets [Array<Bolt::Target>] Targets sharing the same implementation
       # @param task [Bolt::Task] Task being executed
       # @param implementation [Hash] Task implementation with 'path', 'name', 'input_method', 'files' keys
+      # @param file_specs_json [String] The file specs of the implementation's files, as JSON
       # @param arguments_by_target [Hash{Bolt::Target => Hash}] Task parameter names to values for each target
       # @param result_opts [Hash] Options passed through to emit_results (:action, :name, :position)
       # @param callback [Proc] Called with :node_start and :node_result events
       # @return [Array] 2-element array:
       #   - [Hash{Bolt::Target => String}] The task ID of each target that started, empty when none did
       #   - [Array<Bolt::Result>] Error results for the targets that failed the download or did not start
-      def download_and_start_task(targets, task, implementation, arguments_by_target, result_opts, &callback)
+      def download_and_start_task(targets, task, implementation, file_specs_json, arguments_by_target, result_opts, &callback)
         environment = targets.first.options['puppet-environment']
         input_method = implementation['input_method']
-        impl_files = [{ 'name' => File.basename(implementation['name']), 'path' => implementation['path'] }] +
-                     implementation['files']
-        file_specs_json = impl_files.map { |file| task_file_spec(file, task.module_name, environment) }.to_json
 
         # Download task files
         logger.debug { "Downloading task #{task.name} files via bolt_tasks to #{target_count(targets)}" }

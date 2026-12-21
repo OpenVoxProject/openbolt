@@ -573,6 +573,20 @@ describe Bolt::CLI do
         )
       end
 
+      it 'names a Choria flag as the user typed it' do
+        cli.execute('rpc-timeout': 10)
+        expect(@log_output.readlines).to include(
+          /WARN .* CLI arguments \["choria-rpc-timeout"\] might be overridden by Inventory/
+        )
+      end
+
+      it 'names the Choria task agent flag, which is defined with the task flags' do
+        cli.execute('task-agent': 'shell')
+        expect(@log_output.readlines).to include(
+          /WARN .* CLI arguments \["choria-task-agent"\] might be overridden by Inventory/
+        )
+      end
+
       it 'warns when BOLT_INVENTORY is set' do
         with_env_vars('BOLT_INVENTORY' => '{"targets":["foo"]}') do
           cli.execute(options)

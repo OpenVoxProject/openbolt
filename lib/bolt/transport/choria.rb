@@ -67,6 +67,10 @@ module Bolt
       # implementation, but Choria discovers the OS at runtime via the
       # os.family fact. We pass only the detected platform's feature so
       # task.select_implementation picks the correct .ps1 or .sh file.
+      # A .ps1 file without an input method gets its parameters by name on a
+      # Windows target, like it does with the WinRM transport. On a POSIX
+      # target the powershell input method would give it no parameters, so
+      # it gets the default there.
       #
       # @param target [Bolt::Target] Target whose OS determines the implementation
       # @param task [Bolt::Task] Task with platform-specific implementations
@@ -74,7 +78,11 @@ module Bolt
       def select_implementation(target, task)
         features = windows_target?(target) ? ['powershell'] : ['shell']
         impl = task.select_implementation(target, features)
-        impl['input_method'] ||= default_input_method(impl['path'])
+        impl['input_method'] ||= if windows_target?(target) && powershell_file?(impl['path'])
+                                   'powershell'
+                                 else
+                                   default_input_method(impl['path'])
+                                 end
         impl
       end
 
@@ -116,21 +124,47 @@ module Bolt
       # Group targets by collective so each batch uses a single RPC client
       # scope. MCollective RPC calls are published to a collective-specific
       # NATS subject, so targets in different collectives must be in separate
-      # batches. Most deployments have one collective, yielding one batch.
+      # batches. Targets of a collective are grouped further by the options
+      # the batch methods read from a batch's first target, so every target
+      # of a batch has the same value for each. Most deployments have one
+      # collective and the same options for every target, yielding one batch.
       # Bolt runs each batch in its own thread and @rpc_mutex serializes
       # the RPC calls across threads to prevent response misrouting.
       #
       # @param targets [Array<Bolt::Target>] All targets for this operation
-      # @return [Array<Array<Bolt::Target>>] Targets grouped by collective
+      # @return [Array<Array<Bolt::Target>>] Targets grouped by collective and batch options
       def batches(targets)
+        # A target without a host, or with options that fail their validation
+        # when they are first read, gets a batch of its own. Its batch method
+        # raises for it, and the error that a batch raises goes to every
+        # target of that batch, so here it goes to that target alone.
+        alone, grouped = targets.partition do |target|
+          choria_identity(target).nil?
+        rescue Bolt::ValidationError
+          true
+        end
+        return alone.zip if grouped.empty?
+
         # Populates @default_collective from the Choria config so targets
-        # without an explicit collective are grouped correctly.
-        configure_client(targets.first)
-        # A target without a host gets a batch of its own. batch_connected?
-        # raises for it, and the executor gives an error that a batch raises
-        # to every target of that batch.
-        hostless, hosted = targets.partition { |target| choria_identity(target).nil? }
-        hosted.group_by { |target| collective_for(target) }.values + hostless.zip
+        # without an explicit collective are grouped correctly. The executor
+        # asks for the batches outside its rescue, so a config error raised
+        # here would leave the plan function. The grouped targets go into 1
+        # batch instead, whose batch method raises the error again when it
+        # configures the client, and each target gets the error as its result.
+        begin
+          configure_client(grouped.first)
+        rescue Bolt::Error => e
+          logger.debug { "Putting the targets into 1 batch, since the Choria client config failed: #{e.message}" }
+          return [grouped] + alone.zip
+        end
+        # Every option is part of the key, so that a value a batch method reads
+        # from a batch's first target is the value of every target of the
+        # batch. The exceptions are host and run-as, which are read for each
+        # target, collective, which is in the key through collective_for, and
+        # the options of the client, which is configured once for the process.
+        batch_options = Bolt::Config::Transport::Choria::OPTIONS -
+                        %w[brokers collective config-file host mcollective-certname run-as ssl-ca ssl-cert ssl-key]
+        grouped.group_by { |target| [collective_for(target), target.options.slice(*batch_options)] }.values + alone.zip
       end
 
       # Override batch_task to handle multiple targets in one thread using the RPC.
@@ -165,40 +199,42 @@ module Bolt
       # @param callback [Proc] Called with :node_start and :node_result events
       # @return [Array<Bolt::Result>] Results for all targets (successes and failures)
       def batch_task_with(targets, task, target_mapping, options = {}, position = [], &callback)
-        # OpenBolt's apply helper tasks take the apply route whatever task-agent says.
-        return Apply::Run.new(self).run(targets, task, target_mapping, options, position, callback) if apply_helper?(task)
-
-        chosen_agent = targets.first.options['task-agent'] || 'bolt_tasks'
         result_opts = { action: 'task', name: task.name, position: position }
+        with_batch_results(targets, result_opts, callback) do |recorder|
+          # OpenBolt's apply helper tasks take the apply route whatever task-agent says.
+          next Apply::Run.new(self).run(targets, task, target_mapping, options, position, recorder) if apply_helper?(task)
 
-        # The results var here is the error results for incapable targets, to which we'll add in
-        # the successful results from the capable targets as we go.
-        capable, results = prepare_targets(targets, chosen_agent, result_opts, run_as: options[:run_as], &callback)
+          chosen_agent = targets.first.options['task-agent'] || 'bolt_tasks'
 
-        logger.debug { "Task #{task.name} routing: agent: #{chosen_agent}, #{capable.size} capable / #{targets.size - capable.size} incapable" }
+          # The results var here is the error results for incapable targets, to which we'll add in
+          # the successful results from the capable targets as we go.
+          capable, results = prepare_targets(targets, chosen_agent, result_opts, run_as: options[:run_as], &recorder)
 
-        unless capable.empty?
-          # batch_task gives every target the same arguments object, which is unwrapped once
-          unwrapped = {}.compare_by_identity
-          unwrapped_by_target = capable.to_h do |target|
-            arguments = target_mapping[target]
-            [target, unwrapped[arguments] ||= unwrap_sensitive_args(arguments)]
+          logger.debug { "Task #{task.name} routing: agent: #{chosen_agent}, #{capable.size} capable / #{targets.size - capable.size} incapable" }
+
+          unless capable.empty?
+            # batch_task gives every target the same arguments object, which is unwrapped once
+            unwrapped = {}.compare_by_identity
+            unwrapped_by_target = capable.to_h do |target|
+              arguments = target_mapping[target]
+              [target, unwrapped[arguments] ||= unwrap_sensitive_args(arguments)]
+            end
+
+            results += case chosen_agent
+                       when 'bolt_tasks'
+                         run_task_via_bolt_tasks(capable, task, unwrapped_by_target, result_opts, &recorder)
+                       when 'shell'
+                         run_task_via_shell(capable, task, unwrapped_by_target, result_opts, &recorder)
+                       else
+                         raise Bolt::Error.new(
+                           "Unsupported task-agent '#{chosen_agent}'",
+                           'bolt/choria-unsupported-agent'
+                         )
+                       end
           end
 
-          results += case chosen_agent
-                     when 'bolt_tasks'
-                       run_task_via_bolt_tasks(capable, task, unwrapped_by_target, result_opts, &callback)
-                     when 'shell'
-                       run_task_via_shell(capable, task, unwrapped_by_target, result_opts, &callback)
-                     else
-                       raise Bolt::Error.new(
-                         "Unsupported task-agent '#{chosen_agent}'",
-                         'bolt/choria-unsupported-agent'
-                       )
-                     end
+          results
         end
-
-        results
       end
 
       # Override batch_connected? to check all targets in one RPC call. Only

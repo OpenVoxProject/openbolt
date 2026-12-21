@@ -257,6 +257,34 @@ module BoltSpec
       allow(mock_rpc_client).to receive(:kill)
     end
 
+    # Answers shell.run with exit code 0 from every node it goes to, and
+    # returns the list that records each command with the identities it went to.
+    #
+    #   runs = record_shell_runs
+    def record_shell_runs
+      runs = []
+      allow(mock_rpc_client).to receive(:run) do |args|
+        identities = mock_rpc_client.options[:filter]['identity'].dup
+        runs << [args[:command], identities]
+        identities.map { |identity| make_shell_run_result(identity) }
+      end
+      runs
+    end
+
+    # Answers shell.start with its handle from every node it goes to, and
+    # returns the list that records each command with the identities it went to.
+    #
+    #   starts = record_shell_starts('node1.example.com' => 'h1', 'node2.example.com' => 'h2')
+    def record_shell_starts(handles)
+      starts = []
+      allow(mock_rpc_client).to receive(:start) do |args|
+        identities = mock_rpc_client.options[:filter]['identity'].dup
+        starts << [args[:command], identities]
+        identities.map { |identity| make_shell_start_result(identity, handle: handles[identity]) }
+      end
+      starts
+    end
+
     # Rebuild the files that shell.run upload commands wrote, from the
     # commands in the order they ran. Returns a hash of path to content.
     #

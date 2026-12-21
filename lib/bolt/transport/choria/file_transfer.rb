@@ -22,14 +22,16 @@ module Bolt
       # Upload one file to the capable targets through the library.
       def batch_upload(targets, source, destination, options = {}, position = [], &callback)
         result_opts = { action: 'upload', name: source, position: position }
-        capable, results = prepare_targets(targets, 'file_transfer', result_opts, run_as: options[:run_as], &callback)
-        return results if capable.empty?
+        with_batch_results(targets, result_opts, callback) do |recorder|
+          capable, results = prepare_targets(targets, 'file_transfer', result_opts, run_as: options[:run_as], &recorder)
+          next results if capable.empty?
 
-        logger.debug { "Uploading #{source} to #{destination} on #{target_count(capable)}" }
-        results + transfer(capable, result_opts, callback) do |client|
-          outcomes = client.upload(source, destination, identities_of(capable))
-          file_transfer_results(capable, outcomes, result_opts, callback) do |target|
-            Bolt::Result.for_upload(target, source, destination)
+          logger.debug { "Uploading #{source} to #{destination} on #{target_count(capable)}" }
+          results + transfer(capable, result_opts, recorder) do |client|
+            outcomes = client.upload(source, destination, identities_of(capable))
+            file_transfer_results(capable, outcomes, result_opts, recorder) do |target|
+              Bolt::Result.for_upload(target, source, destination)
+            end
           end
         end
       end
@@ -51,17 +53,19 @@ module Bolt
       # @return [Array<Bolt::Result>]
       def download_into(directories, source, position, run_as:, &callback)
         result_opts = { action: 'download', name: source, position: position }
-        capable, results = prepare_targets(directories.keys, 'file_transfer', result_opts, run_as: run_as, &callback)
-        return results if capable.empty?
+        with_batch_results(directories.keys, result_opts, callback) do |recorder|
+          capable, results = prepare_targets(directories.keys, 'file_transfer', result_opts, run_as: run_as, &recorder)
+          next results if capable.empty?
 
-        logger.debug { "Downloading #{source} from #{target_count(capable)}" }
-        # The library takes one directory per identity, so targets behind one
-        # identity share the last one's directory.
-        destination_dirs = capable.to_h { |target| [choria_identity(target), directories.fetch(target)] }
-        results + transfer(capable, result_opts, callback) do |client|
-          outcomes = client.download(source, destination_dirs)
-          file_transfer_results(capable, outcomes, result_opts, callback) do |target, outcome|
-            Bolt::Result.for_download(target, source, destination_dirs.fetch(choria_identity(target)), outcome.path)
+          logger.debug { "Downloading #{source} from #{target_count(capable)}" }
+          # The library takes one directory per identity, so targets behind one
+          # identity share the last one's directory.
+          destination_dirs = capable.to_h { |target| [choria_identity(target), directories.fetch(target)] }
+          results + transfer(capable, result_opts, recorder) do |client|
+            outcomes = client.download(source, destination_dirs)
+            file_transfer_results(capable, outcomes, result_opts, recorder) do |target, outcome|
+              Bolt::Result.for_download(target, source, destination_dirs.fetch(choria_identity(target)), outcome.path)
+            end
           end
         end
       end

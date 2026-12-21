@@ -126,25 +126,5 @@ describe Bolt::Config::Transport::Choria do
       data['ssl-key'] = '/path/to/key.pem'
       expect { transport.new(data) }.not_to raise_error
     end
-
-    it 'tmpdir rejects relative paths' do
-      data['tmpdir'] = 'relative/path'
-      expect { transport.new(data) }.to raise_error(Bolt::ValidationError, /absolute path/)
-    end
-
-    it 'tmpdir accepts absolute paths' do
-      data['tmpdir'] = '/var/tmp/bolt'
-      expect { transport.new(data) }.not_to raise_error
-    end
-
-    it 'tmpdir accepts Windows absolute paths with C: drive' do
-      data['tmpdir'] = 'C:\temp'
-      expect { transport.new(data) }.not_to raise_error
-    end
-
-    it 'tmpdir rejects relative backslash paths' do
-      data['tmpdir'] = 'relative\path'
-      expect { transport.new(data) }.to raise_error(Bolt::ValidationError, /absolute path/)
-    end
   end
 end

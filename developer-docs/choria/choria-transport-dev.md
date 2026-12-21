@@ -37,8 +37,12 @@ OpenBolt Controller                    NATS Broker                Target Node
 Key points:
 - **No persistent connections.** Each RPC call is a request/reply over NATS
   pub/sub.
-- **Multi-target by default.** One RPC call addresses all targets in a batch.
-  NATS pub/sub delivers it in parallel.
+- **Multi-target by default.** One RPC call addresses many targets of a
+  batch, and NATS pub/sub delivers it in parallel. Targets whose requests
+  differ get separate calls, such as the targets of each platform, task
+  implementation, or set of task arguments. The `shell.statuses` calls and
+  the job directory removals grow with their target count, so they go out
+  in chunks of targets (see Batched polling and Job directories).
 - **DDLs are mandatory.** `MCollective::RPC::Client.new(agent)` loads the
   agent's DDL at construction time. DDLs for `rpcutil` and `bolt_tasks` ship
   with the `choria-mcorpc-support` gem. The shell DDL is bundled with OpenBolt
@@ -78,9 +82,9 @@ gem, which provides `MCollective::RPC::Client`. Despite the MCollective name
 | File | Responsibility |
 |------|---------------|
 | `lib/bolt/transport/choria.rb` | Main transport class. Entry point for OpenBolt's executor. Batching, task routing, connectivity checks, and the single-target methods. |
-| `lib/bolt/transport/choria/client.rb` | MCollective client configuration, RPC client creation, `rpc_request` pipeline. One-time setup, NATS/TLS overrides. |
+| `lib/bolt/transport/choria/client.rb` | MCollective client configuration, RPC client creation, `rpc_request` pipeline, and `prepare_targets`. One-time setup, NATS/TLS overrides. |
 | `lib/bolt/transport/choria/agent_discovery.rb` | Agent detection and OS discovery with per-target caching. |
-| `lib/bolt/transport/choria/helpers.rb` | Shared utilities: `prepare_targets`, result builders, polling, security validators. |
+| `lib/bolt/transport/choria/helpers.rb` | Shared utilities: result builders, polling, and security validators. |
 | `lib/bolt/transport/choria/shell.rb` | Shell agent execution: commands, scripts, shell-path tasks. Batched polling architecture. |
 | `lib/bolt/transport/choria/bolt_tasks.rb` | bolt_tasks agent execution: download, async start, status polling, stdout unwrapping. |
 | `lib/bolt/transport/choria/file_transfer.rb` | upload and download through the file_transfer client library: targets to identities, options, outcomes to results, and the connection and logger the library calls back into. |
@@ -121,8 +125,15 @@ The method is serialized by `@rpc_mutex` (see Threading Model).
 
 ### Batching Model
 
-`batches(targets)` groups targets by their Choria collective. Each group runs
-in its own OpenBolt batch thread with a single RPC client scope.
+`batches(targets)` groups targets by their Choria collective and by the
+values of their other options. A batch method reads the options of a batch
+from its first target, and every target of the batch has the same values.
+The grouping leaves out `host` and `run-as`, which are read for each target,
+and the options that configure the client once for the process: `brokers`,
+`config-file`, `mcollective-certname`, `ssl-ca`, `ssl-cert`, and `ssl-key`.
+A target without a host, or with options that fail validation, gets a batch
+of its own, so its error fails only that target. Each group runs in its own
+OpenBolt batch thread with a single RPC client scope.
 
 The `prepare_targets` helper combines the common setup pattern used by every
 batch method:
@@ -134,8 +145,9 @@ batch method:
 5. Emit error results for incapable and refused targets immediately
 6. Return `[capable_targets, error_results]`
 
-**Same-path trick for tmpdir:** All targets in a batch get the same tmpdir
-path (e.g., `/tmp/bolt-choria-abc`). Since they're different machines, this
+**Same-path trick for tmpdir:** The targets of a batch that run the same
+script or task implementation on one platform get the same tmpdir path
+(e.g., `/tmp/bolt-choria-abc`). Since they are different machines, this
 is fine, and it means every infrastructure command (mkdir, chmod, upload) can
 be batched with identical arguments.
 
@@ -171,7 +183,7 @@ transport handles this with:
 
 - **`@agent_cache`**: A `Concurrent::Map` (thread-safe without GIL
   dependency). Multiple batch threads write to it concurrently when targets
-  span multiple collectives.
+  span multiple batches (see Batching Model).
 
 - **Per-target collective read**: `create_rpc_client` reads the collective
   from target options, not from shared transport state.
@@ -325,6 +337,12 @@ OS is detected during agent discovery via the `os.family` fact.
 `select_implementation` in `choria.rb` picks `.ps1` task files for Windows
 targets and `.sh` for POSIX, supporting mixed-platform batches.
 
+Inside a batch, the shell path builds commands, scripts, and tasks for each
+platform (POSIX or Windows). Every platform is built, and its files are
+staged, before the first start, and one polling loop covers all platforms. A
+platform that started before the next one was built or staged would run with
+nobody polling it if that step raised.
+
 **Known gap (Phase 5):** `batch_script` does not handle `options[:pwsh_params]`
 (PowerShell named parameter splatting for `.ps1` scripts). This option is only
 reachable from the `run_script` plan function and YAML plan `script` steps,
@@ -463,6 +481,11 @@ The shell path for task execution must handle four input methods:
   (`Bolt::Shell::Powershell::Snippets`): base64 JSON that is splatted onto
   the parameters the script declares. Any other task runs without
   arguments, as it does with the SSH and WinRM transports.
+
+A task without an `input_method` gets `both`, except a `.ps1` file on a
+Windows target, which gets `powershell`, like it does with the WinRM
+transport. `select_implementation` in `choria.rb` sets it for the shell path
+and the bolt_tasks path.
 
 **Why `printf '%s'` instead of `echo`**: `echo` interprets backslash escape
 sequences on some platforms (e.g., `\n` becomes a newline). `printf '%s'`
@@ -642,9 +665,10 @@ task_id.
 ### OpenBolt concurrency vs. Choria concurrency
 
 OpenBolt's `--concurrency` setting controls parallel target processing in
-SSH/WinRM transports. This does not apply to Choria. The Choria transport
-handles its own concurrency: `batches()` groups targets by collective
-(typically 1 group), and each batch uses MCollective's native multi-node RPC.
+SSH/WinRM transports. For Choria, it bounds only how many batches run at the
+same time. The Choria transport handles its own concurrency: `batches()`
+groups targets by collective and by option values (typically 1 group, see
+Batching Model), and each batch uses MCollective's native multi-node RPC.
 
 ### Known scaling limitations
 
@@ -654,13 +678,11 @@ handles its own concurrency: `batches()` groups targets by collective
 - **Agent discovery for offline nodes:** Non-responding targets are not cached
   (to allow retry), so each operation re-queries offline nodes. At 10,000
   targets with many offline, this adds discovery overhead.
-- **Per-target options in batches:** Targets in one collective share the
-  request-level options: the timeouts, the task agent, the interpreters, the
-  Puppet environment, the shell tmpdir base and `cleanup` for the tmpdir. A
-  batch reads them from its first target, so targets whose values differ get
-  the first target's values. Batching by option values as well would serialize one batch per
-  distinct set of values, which is far slower when the values vary per target.
-  `run-as` is not one of them, since `prepare_targets` checks it per target.
+- **Per-target options in batches:** Targets whose option values differ go
+  into separate batches (see Batching Model), up to one batch per target
+  when every target has its own values. Each batch makes its own RPC calls,
+  and `@rpc_mutex` serializes the calls of all batches, so a run makes more
+  serialized RPC calls with every distinct set of values.
 - **Shell uploads in chunks:** `upload_file_content` embeds base64 file
   content in `shell.run` commands, and the shell agent DDL caps `command` at
   10,240 characters. So each call contains 6,000 bytes of raw content on POSIX
@@ -696,9 +718,9 @@ handles its own concurrency: `batches()` groups targets by collective
 | File | Coverage |
 |------|---------|
 | `spec/unit/transport/choria_spec.rb` | Main transport: batching, task routing, connectivity |
-| `spec/unit/transport/choria/client_spec.rb` | Client config, RPC client creation |
+| `spec/unit/transport/choria/client_spec.rb` | Client config, RPC client creation, RPC pipeline, and prepare_targets |
 | `spec/unit/transport/choria/agent_discovery_spec.rb` | Agent detection, caching, version checks |
-| `spec/unit/transport/choria/helpers_spec.rb` | RPC pipeline, prepare_targets, security validators |
+| `spec/unit/transport/choria/helpers_spec.rb` | Result builders, polling, and security validators |
 | `spec/unit/transport/choria/shell_spec.rb` | Shell execution, polling, uploads, cleanup |
 | `spec/unit/transport/choria/bolt_tasks_spec.rb` | bolt_tasks execution, polling, stdout unwrapping |
 | `spec/unit/transport/choria/file_transfer_spec.rb` | The adapter over the file_transfer client library against a stand-in for it: options, identities, outcomes to results, the connection and logger, the missing library |
