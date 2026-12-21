@@ -27,8 +27,7 @@ module Bolt
             result_opts = { action: 'task', name: task.name, position: position }
             hint = 'Running an apply block, apply_prep, or get_resources over Choria needs the OpenVox agent and the ' \
                    'openbolt_apply Choria agent on the target.'
-            capable, results = @transport.prepare_targets(targets, 'openbolt_apply', result_opts,
-                                                          run_as: options[:run_as], hint: hint, &callback)
+            capable, results = @transport.prepare_targets(targets, 'openbolt_apply', result_opts, hint: hint, &callback)
             return results if capable.empty?
 
             job = SecureRandom.hex(8)
