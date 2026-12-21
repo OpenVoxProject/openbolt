@@ -26,6 +26,11 @@ module Bolt
           capable, results = prepare_targets(targets, 'file_transfer', result_opts, run_as: options[:run_as], &recorder)
           next results if capable.empty?
 
+          if tmpdir_set?(capable.first)
+            Bolt::Logger.warn_once('choria_upload_tmpdir', 'The tmpdir option has no effect on an upload over the Choria transport. ' \
+                                                           'The file_transfer agent writes a file under a temporary name next to ' \
+                                                           'its destination.')
+          end
           logger.debug { "Uploading #{source} to #{destination} on #{target_count(capable)}" }
           results + transfer(capable, result_opts, recorder) do |client|
             outcomes = client.upload(source, destination, identities_of(capable))

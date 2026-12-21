@@ -11,6 +11,8 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
 
   # The error the agent adds to the stdout of a task that exits 1 without an error of its own
   let(:agent_error) { { 'kind' => 'choria.tasks/task-error', 'msg' => 'The task errored with a code 1', 'details' => { 'exitcode' => 1 } } }
+  # Ends each error and warning about what the bolt_tasks route cannot do
+  let(:hint) { 'Set task-agent to shell, or pass --choria-task-agent shell, to run the task through the shell agent.' }
 
   # A Linux target and a Windows target, which run the 2 implementations of cross_platform_task
   shared_context 'a Linux and a Windows target for cross_platform_task' do
@@ -217,6 +219,161 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
       expect(results.map(&:target)).to contain_exactly(target, target2)
       expect(results.map(&:error_hash)).to all(include('kind' => 'bolt/path-traversal'))
     end
+
+    it 'gives the targets of an implementation that has an interpreters entry the error before the first request, and runs the others' do
+      [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria interpreters], { '.ps1' => 'pwsh' }) }
+      requests = stub_bolt_tasks_job
+      requests_before_result = {}
+
+      results = transport.batch_task([target, target2], cross_platform_task, {}) do |event|
+        requests_before_result[event[:result].target] = requests.length if event[:type] == :node_result
+      end
+
+      expect(results.find { |result| result.target == target2 }.error_hash).to include(
+        'kind' => 'bolt/choria-unsupported-task',
+        'msg' => "The interpreters option has an entry for .ps1 files, which the bolt_tasks agent cannot apply to task mymod::crosstask. #{hint}"
+      )
+      expect(requests_before_result[target2]).to eq(0)
+      expect(requests.map { |request| request[:identities] }.uniq).to eq([['node1.example.com']])
+      expect(results.find { |result| result.target == target }.value).to eq('result' => 'ok')
+    end
+
+    it 'downloads and starts a .ps1 task without an input method on a Windows target with an interpreters entry for .ps1 files' do
+      inventory.set_config(target2, %w[choria interpreters], { '.ps1' => 'pwsh' })
+      ps1_task = Bolt::Task.new('mymod::crosstask', {}, [{ 'name' => 'crosstask.ps1', 'path' => '/path/to/crosstask.ps1' }])
+      requests = stub_bolt_tasks_job
+
+      result = transport.batch_task([target2], ps1_task, {}).first
+
+      expect(result.value).to eq('result' => 'ok')
+      expect(requests.filter_map { |request| request[:action] unless request[:action] == :task_status }).to eq(%i[download run_no_wait])
+      expect(requests.find { |request| request[:action] == :run_no_wait }).to include(input_method: 'powershell')
+    end
+
+    it 'refuses a .ps1 task with the powershell input method on a POSIX target with an interpreters entry for .ps1 files' do
+      inventory.set_config(target, %w[choria interpreters], { '.ps1' => 'pwsh' })
+      ps1_task = Bolt::Task.new('mymod::crosstask', { 'input_method' => 'powershell' },
+                                [{ 'name' => 'crosstask.ps1', 'path' => '/path/to/crosstask.ps1' }])
+      expect(mock_rpc_client).not_to receive(:download)
+
+      result = transport.batch_task([target], ps1_task, {}).first
+
+      expect(result.error_hash).to include(
+        'kind' => 'bolt/choria-unsupported-task',
+        'msg' => "The interpreters option has an entry for .ps1 files, which the bolt_tasks agent cannot apply to task mymod::crosstask. #{hint}"
+      )
+    end
+
+    { 'tmpdir' => '/var/tmp', 'cleanup' => false }.each do |option, value|
+      it "warns once that tmpdir and cleanup have no effect, and runs the task, when #{option} is #{value}" do
+        inventory.set_config(target, ['choria', option], value)
+        stub_bolt_tasks_job
+        expect(Bolt::Logger).to receive(:warn_once).with(
+          'choria_bolt_tasks_options',
+          "The tmpdir and cleanup options have no effect on a task that runs through the bolt_tasks agent. #{hint}"
+        )
+
+        expect(transport.batch_task([target], task, {}).first.value).to eq('result' => 'ok')
+      end
+    end
+
+    it 'does not warn about tmpdir and cleanup when both have their defaults' do
+      stub_bolt_tasks_job
+      expect(Bolt::Logger).not_to receive(:warn_once)
+
+      transport.batch_task([target], task, {})
+    end
+
+    context 'with input that the agent cannot take' do
+      def stub_task_file(path)
+        allow(Digest::SHA256).to receive(:file).with(path).and_return(instance_double(Digest::SHA256, hexdigest: 'abc123'))
+        allow(File).to receive(:size).with(path).and_return(8)
+      end
+
+      it 'gives the targets of an implementation whose file list is longer than the agent accepts the error, and runs the others' do
+        long_name = "mymod/files/#{'a' * 2000}"
+        long_task = Bolt::Task.new(
+          'mymod::crosstask',
+          { 'input_method' => 'both', 'implementations' => [
+            { 'name' => 'crosstask.sh', 'requirements' => ['shell'] },
+            { 'name' => 'crosstask.ps1', 'requirements' => ['powershell'], 'files' => [long_name] }
+          ] },
+          cross_platform_task.files + [{ 'name' => long_name, 'path' => '/path/to/long' }]
+        )
+        stub_task_file('/path/to/long')
+        requests = stub_bolt_tasks_job
+
+        results = transport.batch_task([target, target2], long_task, {})
+
+        # 166 characters for the file spec of crosstask.ps1, 154 plus twice the 2000 of the name for the long file, and 3 for the array
+        expect(results.find { |result| result.target == target2 }.error_hash).to include(
+          'kind' => 'bolt/choria-unsupported-task',
+          'msg' => "The file list of task mymod::crosstask is 4323 characters long as JSON, and the bolt_tasks agent accepts 4000. #{hint}"
+        )
+        expect(requests.map { |request| request[:identities] }.uniq).to eq([['node1.example.com']])
+        expect(results.find { |result| result.target == target }.ok?).to be true
+      end
+
+      it 'gives the targets whose arguments are longer as JSON than the agent accepts the error, and runs the targets with other arguments' do
+        requests = stub_bolt_tasks_job
+
+        results = transport.batch_task_with([target, target2], task, target => { 'data' => 'x' * 102_390 }, target2 => { 'data' => 'small' })
+
+        expect(results.find { |result| result.target == target }.error_hash).to include(
+          'kind' => 'bolt/choria-unsupported-task',
+          'msg' => "The arguments of task mymod::mytask are 102401 characters long as JSON, and the bolt_tasks agent accepts 102400. #{hint}"
+        )
+        expect(requests.map { |request| request[:identities] }.uniq).to eq([['node2.example.com']])
+        expect(results.find { |result| result.target == target2 }.ok?).to be true
+      end
+
+      it 'runs a task that takes its input on stdin only and has extra files, like the tasks that use a task helper' do
+        stdin_task = Bolt::Task.new(task_name, { 'input_method' => 'stdin', 'files' => ['mymod/files/helper.sh'] },
+                                    task.files + [{ 'name' => 'mymod/files/helper.sh', 'path' => '/path/to/helper.sh' }])
+        stub_task_file('/path/to/helper.sh')
+        requests = stub_bolt_tasks_job
+
+        result = transport.batch_task([target], stdin_task, {}).first
+
+        expect(result.value).to eq('result' => 'ok')
+        expect(requests.find { |request| request[:action] == :run_no_wait }).to include(input_method: 'stdin')
+      end
+
+      it 'gives the targets with arguments that the agent does not pass as JSON the error when the task takes its input from ' \
+         'the environment only, names those arguments, and runs the targets with other arguments' do
+        environment_task = Bolt::Task.new(task_name, { 'input_method' => 'environment' }, task.files)
+        requests = stub_bolt_tasks_job
+        arguments = { 'name' => 'web', 'ports' => [80, 443], 'tags' => { 'role' => 'web' }, 'owner' => nil, 'mirrors' => ['a', nil] }
+
+        results = transport.batch_task_with([target, target2], environment_task, target => arguments, target2 => { 'name' => 'db' })
+
+        expect(results.find { |result| result.target == target }.error_hash).to include(
+          'kind' => 'bolt/choria-unsupported-task',
+          'msg' => 'Task mymod::mytask takes its input from the environment only, where the bolt_tasks agent does not pass these ' \
+                   "parameters as JSON: tags, mirrors. #{hint}"
+        )
+        expect(requests.map { |request| request[:identities] }.uniq).to eq([['node2.example.com']])
+        expect(results.find { |result| result.target == target2 }.ok?).to be true
+      end
+
+      it 'sends a task that takes its input from the environment only with an undef argument to the agent' do
+        environment_task = Bolt::Task.new(task_name, { 'input_method' => 'environment' }, task.files)
+        requests = stub_bolt_tasks_job
+
+        result = transport.batch_task([target], environment_task, { 'owner' => nil }).first
+
+        expect(result.value).to eq('result' => 'ok')
+        expect(requests.find { |request| request[:action] == :run_no_wait }).to include(input_method: 'environment')
+      end
+
+      it 'runs a task that takes its input from the environment and stdin with a hash, an array, and undef in its arguments' do
+        stub_bolt_tasks_job
+
+        result = transport.batch_task([target], task, { 'ports' => [80], 'tags' => { 'role' => 'web' }, 'owner' => nil }).first
+
+        expect(result.value).to eq('result' => 'ok')
+      end
+    end
   end
 
   describe '#download_and_start_task' do
@@ -355,12 +512,42 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
         expect(result.error_hash['msg']).to match(/failed to download task files: Could not download task files from puppet server/)
       end
 
-      it 'returns error when download returns no response' do
+      it 'returns error without the sentence about the OpenVox server when download returns no response' do
         allow(mock_rpc_client).to receive(:download).and_return([])
 
         result = transport.batch_task([target], task, {}).first
         expect(result.ok?).to be false
-        expect(result.error_hash['msg']).to match(/No response from .+ for bolt_tasks\.download/)
+        expect(result.error_hash['msg']).to eq('No response from choria://node1.example.com for bolt_tasks.download')
+      end
+
+      context 'with an error that the agent raised' do
+        let(:server_hint) do
+          "If the task is missing from the 'staging' environment on the OpenVox server, or its files differ there, add or update " \
+            "it there, since the bolt_tasks agent downloads a task from the server. #{hint}"
+        end
+
+        before(:each) { inventory.set_config(target, %w[choria puppet-environment], 'staging') }
+
+        it 'says on a failed download that the task has to be on the OpenVox server with the same files' do
+          failed_dl = make_rpc_result(sender: target, statuscode: 5, statusmsg: 'Could not download task file: RuntimeError: 404')
+          allow(mock_rpc_client).to receive(:download).and_return([failed_dl])
+
+          expect(transport.batch_task([target], task, {}).first.error_hash).to include(
+            'kind' => 'bolt/choria-rpc-error',
+            'msg' => 'bolt_tasks.download on choria://node1.example.com returned RPC error: Could not download task file: ' \
+                     "RuntimeError: 404 (code 5). #{server_hint}"
+          )
+        end
+
+        it 'says on a run_no_wait error that the task has to be on the OpenVox server with the same files' do
+          mismatch = 'Task mymod::mytask is not available or does not match the specification, please download it'
+          allow(mock_rpc_client).to receive(:run_no_wait).and_return([make_rpc_result(sender: target, statuscode: 5, statusmsg: mismatch)])
+
+          expect(transport.batch_task([target], task, {}).first.error_hash).to include(
+            'kind' => 'bolt/choria-rpc-error',
+            'msg' => "bolt_tasks.run_no_wait on choria://node1.example.com returned RPC error: #{mismatch} (code 5). #{server_hint}"
+          )
+        end
       end
 
       it 'returns error when run_no_wait returns no response' do
@@ -699,7 +886,7 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
         expect(results.map(&:value)).to eq([{ 'result' => 'ok' }] * 2)
       end
 
-      it 'times out the targets of every task id after 1 task-timeout' do
+      it 'times out the targets of every task id after 1 task-timeout, and says that the tasks may still be running' do
         [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria task-timeout], 3) }
         now = 0
         allow(Process).to receive(:clock_gettime).and_call_original
@@ -714,11 +901,12 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
         results = transport.batch_task([target, target2], cross_platform_task, {})
 
         expect(polled).to eq([[1, 'task-1'], [1, 'task-2'], [2, 'task-1'], [2, 'task-2'], [3, 'task-1'], [3, 'task-2']])
+        may_still_run = 'The bolt_tasks agent cannot stop a task, so it may still be running.'
         expect(results.map(&:error_hash))
           .to match([include('kind' => 'bolt/choria-task-timeout',
-                             'msg' => 'Task mymod::crosstask timed out after 3 seconds on choria://node1.example.com'),
+                             'msg' => "Task mymod::crosstask timed out after 3 seconds on choria://node1.example.com. #{may_still_run}"),
                      include('kind' => 'bolt/choria-task-timeout',
-                             'msg' => 'Task mymod::crosstask timed out after 3 seconds on choria://node2.example.com')])
+                             'msg' => "Task mymod::crosstask timed out after 3 seconds on choria://node2.example.com. #{may_still_run}")])
       end
     end
   end

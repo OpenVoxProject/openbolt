@@ -276,7 +276,10 @@ wait as its TTL, since a target drops a request older than its TTL and the
 copies at the end of a batch arrive last. A directory adds one `mkdir` per
 directory and the loop above per file. A link to a file is sent as the
 file it points at, and a link to a directory is skipped with a warning, so
-the walk cannot loop.
+the walk cannot loop. The agent writes each file under a temporary name
+beside its destination, so the `tmpdir` option has no effect on an upload.
+A `tmpdir` that differs from the default gets the `choria_upload_tmpdir`
+warning.
 
 ### download on N targets
 
@@ -563,6 +566,32 @@ option (default `bolt_tasks`). There is no automatic fallback between agents.
 If the selected agent is not available on a target, that target gets a clear
 error. This is simpler and more predictable than a try-and-fallback approach.
 
+### bolt_tasks route limits
+
+The bolt_tasks agent decides how to start a task and keeps its files in its
+own spool directory. Before the download, the route fails each target whose
+task the agent cannot run as asked, with kind `bolt/choria-unsupported-task`
+and the hint to use the shell agent:
+
+- The `interpreters` option has an entry for the task's file type. A `.ps1`
+  task that gets its arguments as PowerShell parameters on a Windows target
+  is exempt, since it starts without the entry on the shell path and over
+  WinRM as well.
+- The file list or the arguments are longer as JSON than the agent's DDL
+  accepts. `ddl_input_limit` reads the limit, and a limit of 0 means none.
+- The task takes its input from the environment only and gets a parameter
+  that the agent would not pass as JSON, such as a non-empty hash.
+
+With the `both` and `environment` input methods, the agent sets each `PT_`
+variable from the value's `to_s`, where the shell path and the other
+transports set JSON for a value that is not a string. A `both` task also
+gets its input as JSON on stdin, so the route refuses only an
+environment-only task, and an undefined value reaches that task as an empty
+string. A `tmpdir` or `cleanup` that differs from its default gets the
+`choria_bolt_tasks_options` warning. An RPC error of the download or the
+start gets a sentence about the task on the OpenVox server and the hint to
+use the shell agent.
+
 ### Batched shell polling
 
 Shell polling uses `shell.list` + `shell.statuses` instead of per-handle
@@ -574,8 +603,9 @@ agent is required because it is the first version with `shell.statuses`.
 
 When `wait_for_shell_results` times out, it kills background processes via
 `shell.kill` to prevent orphans on target nodes. This does NOT apply to
-bolt_tasks (which has no kill mechanism). The bolt_tasks agent eventually
-times out its own subprocess based on the DDL timeout.
+bolt_tasks (which has no kill mechanism). A bolt_tasks task that times out
+may still be running on the node, and its `bolt/choria-task-timeout` error
+says so.
 
 ### Job directories
 
@@ -669,6 +699,9 @@ SSH/WinRM transports. For Choria, it bounds only how many batches run at the
 same time. The Choria transport handles its own concurrency: `batches()`
 groups targets by collective and by option values (typically 1 group, see
 Batching Model), and each batch uses MCollective's native multi-node RPC.
+The CLI warns when `--concurrency` is set and a target of the command uses
+Choria (`choria_concurrency`), except for a plan run, which resolves its own
+targets.
 
 ### Known scaling limitations
 

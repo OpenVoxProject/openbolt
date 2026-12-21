@@ -35,6 +35,13 @@ module Bolt
             @transport.logger.debug { "Running #{task.name} as job #{job} on #{@transport.target_count(capable)}" }
 
             first_target = capable.first
+            helper_path = @transport.select_implementation(first_target, task)['path']
+            if @transport.tmpdir_set?(first_target) || @transport.select_interpreter(helper_path, first_target.options['interpreters'])
+              Bolt::Logger.warn_once('choria_apply_options',
+                                     'The tmpdir option and an interpreters entry for .rb files have no effect on an apply block, ' \
+                                     'apply_prep, or get_resources over the Choria transport. The openbolt_apply Choria agent keeps ' \
+                                     'their files in its own job directory and runs them with the Ruby of the OpenVox agent.')
+            end
             apply_timeout = first_target.options['apply-timeout']
             message_data_bytes = first_target.options['message-data-size'] * 1024
             sender = Sender.new(@transport, message_data_bytes: message_data_bytes,
@@ -46,7 +53,7 @@ module Bolt
             # The targets whose helper may still be running.
             unknown = []
             begin
-              helper = File.binread(@transport.select_implementation(first_target, task)['path'])
+              helper = File.binread(helper_path)
               files = Arguments.new(@transport, arguments_by_target.slice(*capable))
               # The helper and the plugins are the same for every target. The
               # arguments go once to each group of targets that share them. An

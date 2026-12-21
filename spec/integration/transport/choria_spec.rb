@@ -425,6 +425,7 @@ describe Bolt::Transport::Choria do
     include BoltSpec::PAL
 
     let(:pal) { make_pal }
+    let(:hint) { 'Set task-agent to shell, or pass --choria-task-agent shell, to run the task through the shell agent.' }
 
     before do
       # The first download waits for the server to load its environment
@@ -481,7 +482,44 @@ describe Bolt::Transport::Choria do
 
         expect(result.error_hash).to include(
           'kind' => 'bolt/choria-rpc-error',
-          'msg' => %r{\Abolt_tasks\.download on choria://choria_node1 returned RPC error: Could not download task file: .*404.*\(code 5\)\z}m
+          'msg' => %r{\Abolt_tasks\.download on choria://choria_node1 returned RPC error: Could not download task file: .*404.*\(code 5\)\. }m
+        )
+        expect(result.error_hash['msg']).to end_with(
+          "If the task is missing from the 'production' environment on the OpenVox server, or its files differ there, add or " \
+          'update it there, since the bolt_tasks agent downloads a task from the server. Set task-agent to shell, or pass ' \
+          '--choria-task-agent shell, to run the task through the shell agent.'
+        )
+      end
+    end
+
+    it 'fails a task whose file type has an interpreters entry, which the agent cannot apply' do
+      set_config(target, 'interpreters' => { '.sh' => '/bin/sh' })
+
+      result = runner.batch_task([target], pal.get_task('sample::echo'), { 'message' => 'hello' }).first
+
+      expect(result.error_hash).to include(
+        'kind' => 'bolt/choria-unsupported-task',
+        'msg' => "The interpreters option has an entry for .sh files, which the bolt_tasks agent cannot apply to task sample::echo. #{hint}"
+      )
+    end
+
+    it 'fails a task whose arguments are longer as JSON than the agent accepts' do
+      result = runner.batch_task([target], pal.get_task('sample::echo'), { 'message' => 'x' * 102_400 }).first
+
+      expect(result.error_hash).to include(
+        'kind' => 'bolt/choria-unsupported-task',
+        'msg' => "The arguments of task sample::echo are 102414 characters long as JSON, and the bolt_tasks agent accepts 102400. #{hint}"
+      )
+    end
+
+    it 'fails a task that takes its input from the environment only and has a hash argument, which the agent does not pass as JSON' do
+      with_task_containing('tasks_test', "#!/bin/sh\nprintenv PT_tags", 'environment', '.sh') do |task|
+        result = runner.batch_task([target], task, { 'tags' => { 'role' => 'web' } }).first
+
+        expect(result.error_hash).to include(
+          'kind' => 'bolt/choria-unsupported-task',
+          'msg' => 'Task tasks_test takes its input from the environment only, where the bolt_tasks agent does not pass these ' \
+                   "parameters as JSON: tags. #{hint}"
         )
       end
     end
