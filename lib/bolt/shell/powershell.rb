@@ -308,7 +308,7 @@ module Bolt
         if (conn.max_command_length && command.length > conn.max_command_length) ||
            wrap_command
           return with_tmpdir do |dir|
-            command += "\r\nif (!$?) { if($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }"
+            command = Snippets.exit_on_failure(command)
             script_file = File.join(dir, "#{SecureRandom.uuid}_wrapper.ps1")
             conn.upload_file(StringIO.new(command), script_file)
             args = self.class.escape_arguments([script_file])

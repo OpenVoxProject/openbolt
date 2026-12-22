@@ -77,6 +77,8 @@ module Bolt
               platform_command = "sh -c #{Shellwords.shellescape(command)}"
             end
             platform_command = prepend_env_vars(first_target, platform_command, env_vars, 'run_command env_vars')
+            # powershell.exe turns the exit code of a failing native program into 1
+            platform_command = Bolt::Shell::Powershell::Snippets.exit_on_failure(platform_command) if windows_target?(first_target)
             start_command = prepend_run_as(first_target, platform_command, user)
             start_length = shell_agent_command(first_target, start_command).length
             next [platform_targets, start_command] if start_length <= start_limit
@@ -132,14 +134,7 @@ module Bolt
             first_target = platform_targets.first
             tmpdir = generate_tmpdir_path(first_target)
             remote_path = join_path(first_target, tmpdir, File.basename(script))
-            command = if pwsh_params && windows_target?(first_target) && powershell_file?(remote_path)
-                        powershell_params_command(remote_path, pwsh_params)
-                      else
-                        cmd_parts = [executable_command(first_target, remote_path, interpreter)]
-                        cmd_parts += arguments.map { |arg| escape_arg(first_target, arg) }
-                        cmd_parts.join(' ')
-                      end
-            command = prepend_env_vars(first_target, command, options[:env_vars], 'run_script env_vars')
+            command = build_script_command(first_target, remote_path, arguments, interpreter, options[:env_vars], pwsh_params)
             { targets: platform_targets, command: command, tmpdir: tmpdir,
               executable_content: script_content, executable_path: remote_path,
               run_as: run_as_user(first_target, options[:run_as]) }
@@ -460,7 +455,7 @@ module Bolt
         pipeline = Bolt::Task::STDIN_METHODS.include?(input_method)
         ready_targets = active_targets.group_by { |target| arguments_by_target[target] }.flat_map do |arguments, arguments_targets|
           arguments = arguments.merge('_installdir' => tmpdir) if extra_files.any?
-          command = build_task_command(first_target, remote_task_path, arguments, input_method, first_target.options['interpreters'])
+          command = build_task_command(first_target, tmpdir, remote_task_path, arguments, input_method, first_target.options['interpreters'])
           staged_targets, run_file_results = stage_run_file(arguments_targets, command, run_file, result_opts,
                                                             pipeline: pipeline, &callback)
           failed_results += run_file_results

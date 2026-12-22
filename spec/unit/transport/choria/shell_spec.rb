@@ -12,6 +12,11 @@ describe Bolt::Transport::Choria do
   # The words the Bash shell puts in front of a command to run it as deploy
   let(:sudo) { 'sudo -S -H -u deploy -p \[sudo\]\ Bolt\ needs\ to\ run\ as\ another\ user,\ password:\ ' }
 
+  # What the shell agent of a Windows target gets for a command
+  def windows_command(command)
+    transport.powershell_cmd(Bolt::Shell::Powershell::Snippets.exit_on_failure(command))
+  end
+
   describe '#generate_tmpdir_path' do
     it 'generates a path under the target tmpdir with a uuid suffix' do
       allow(SecureRandom).to receive(:uuid).and_return('test-uuid')
@@ -281,7 +286,7 @@ describe Bolt::Transport::Choria do
     end
 
     describe 'Windows targets' do
-      it 'wraps commands in PowerShell encoding for Windows targets' do
+      it 'runs the command in a powershell.exe that exits with the exit code of a failing native program' do
         stub_agents(target, %w[rpcutil shell], os_family: 'windows')
 
         captured_cmd = nil
@@ -294,6 +299,8 @@ describe Bolt::Transport::Choria do
 
         transport.batch_command([target], 'hostname', {})
         expect(captured_cmd).to start_with('powershell.exe -NoProfile -NonInteractive -EncodedCommand ')
+        script = Base64.decode64(captured_cmd.split.last).force_encoding('UTF-16LE').encode('UTF-8')
+        expect(script).to eq("hostname\r\nif (!$?) { if($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }")
       end
 
       it 'starts the command on each platform of a batch in the form of that platform and returns both results' do
@@ -306,7 +313,7 @@ describe Bolt::Transport::Choria do
         results = transport.batch_command([target2, target], 'hostname', {})
 
         expect(starts).to contain_exactly(['hostname', ['node1.example.com']],
-                                          [transport.powershell_cmd('hostname'), ['node2.example.com']])
+                                          [windows_command('hostname'), ['node2.example.com']])
         expect(results.to_h { |result| [result.target, result.value['stdout']] }).to eq(target => 'posix', target2 => 'windows')
       end
 
@@ -362,7 +369,7 @@ describe Bolt::Transport::Choria do
 
         expect(results.find { |result| result.target == target2 }.error_hash).to include(
           'kind' => 'bolt/choria-command-too-long',
-          'msg' => "The command is #{transport.powershell_cmd(command).length} characters long as the shell agent receives it, " \
+          'msg' => "The command is #{windows_command(command).length} characters long as the shell agent receives it, " \
                    'encoded for powershell.exe, and the shell agent accepts 10240. Run it as a script instead.'
         )
         expect(results.find { |result| result.target == target }.value['stdout']).to eq('posix')
@@ -460,8 +467,7 @@ describe Bolt::Transport::Choria do
 
         transport.batch_command([target], '$greeting = $env:MY_VAR; Write-Output $greeting',
                                 { env_vars: { 'MY_VAR' => 'hello' } })
-        script = Base64.decode64(captured_cmd.split.last).force_encoding('UTF-16LE').encode('UTF-8')
-        expect(script).to eq("$env:MY_VAR = 'hello'; $greeting = $env:MY_VAR; Write-Output $greeting")
+        expect(captured_cmd).to eq(windows_command("$env:MY_VAR = 'hello'; $greeting = $env:MY_VAR; Write-Output $greeting"))
       end
 
       it 'accepts values that are not strings on Windows targets' do
@@ -473,8 +479,7 @@ describe Bolt::Transport::Choria do
         end
 
         transport.batch_command([target], 'mycommand', { env_vars: { 'COUNT' => 5, 'FLAG' => true, 'EMPTY' => nil } })
-        script = Base64.decode64(captured_cmd.split.last).force_encoding('UTF-16LE').encode('UTF-8')
-        expect(script).to eq("$env:COUNT = '5'; $env:FLAG = 'true'; $env:EMPTY = ''; mycommand")
+        expect(captured_cmd).to eq(windows_command("$env:COUNT = '5'; $env:FLAG = 'true'; $env:EMPTY = ''; mycommand"))
       end
     end
 
@@ -540,7 +545,7 @@ describe Bolt::Transport::Choria do
         transport.batch_command([target, target2], 'hostname', { run_as: 'deploy' })
 
         expect(starts).to contain_exactly(["#{sudo} sh -c hostname", ['node1.example.com']],
-                                          [transport.powershell_cmd('hostname'), ['node2.example.com']])
+                                          [windows_command('hostname'), ['node2.example.com']])
       end
     end
 
@@ -1045,6 +1050,8 @@ describe Bolt::Transport::Choria do
     end
 
     context 'on a Windows target' do
+      let(:script_path) { '/tmp/test_script.rb' }
+
       before(:each) do
         stub_agents(target, %w[rpcutil shell], os_family: 'windows')
       end
@@ -1069,53 +1076,16 @@ describe Bolt::Transport::Choria do
         scripts = run_commands.map { |command| Base64.decode64(command.split.last).force_encoding('UTF-16LE').encode('UTF-8') }
         expect(scripts).to match([
                                    transport.make_tmpdir_command(target, 'C:\Windows\Temp\bolt-choria-test-uuid'),
-                                   a_string_starting_with("[IO.File]::WriteAllBytes('C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.sh', "),
+                                   a_string_starting_with("[IO.File]::WriteAllBytes('C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.rb', "),
                                    a_string_starting_with("[IO.File]::WriteAllBytes('C:\\Windows\\Temp\\bolt-choria-test-uuid\\bolt_run.ps1', "),
                                    "Remove-Item -LiteralPath 'C:\\Windows\\Temp\\bolt-choria-test-uuid' -Recurse -Force"
                                  ])
+        process = Bolt::Shell::Powershell.execute_process('ruby.exe', ['-S', '"C:\Windows\Temp\bolt-choria-test-uuid\test_script.rb"', '"x y"'])
         expect(uploaded_files(run_commands)['C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'])
-          .to eq("& 'C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.sh' 'x y'\nif (-not $?) { exit 1 }")
+          .to eq(Bolt::Shell::Powershell::Snippets.exit_on_failure(process))
         expect(start_script).to eq("$boltRunFile = 'C:\\Windows\\Temp\\bolt-choria-test-uuid\\bolt_run.ps1'; " \
                                    '$boltRunScript = [IO.File]::ReadAllText($boltRunFile); ' \
                                    'Remove-Item -LiteralPath $boltRunFile -Force; & ([ScriptBlock]::Create($boltRunScript))')
-      end
-
-      it 'runs the script through the PowerShell call operator, with and without env vars' do
-        run_commands = []
-        allow(mock_rpc_client).to receive(:run) do |args|
-          run_commands << args[:command]
-          [make_shell_run_result(target)]
-        end
-        stub_shell_start({ target => { handle: 'h1' } })
-        stub_shell_list({ target => { handle: 'h1' } })
-        stub_shell_status({ target => { handle: 'h1', stdout: 'hello' } })
-        run_file = 'C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'
-
-        transport.batch_script([target], script_path, ['x y'], {}, [])
-        expect(uploaded_files(run_commands)[run_file].lines.first.chomp)
-          .to eq("& 'C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.sh' 'x y'")
-
-        run_commands.clear
-        transport.batch_script([target], script_path, ['x y'], { env_vars: { 'MY_VAR' => 'v' } }, [])
-        expect(uploaded_files(run_commands)[run_file].lines.first.chomp)
-          .to eq("$env:MY_VAR = 'v'; & 'C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.sh' 'x y'")
-      end
-
-      it 'passes script arguments that are not strings as strings' do
-        run_commands = []
-        allow(mock_rpc_client).to receive(:run) do |args|
-          run_commands << args[:command]
-          [make_shell_run_result(target)]
-        end
-        stub_shell_start({ target => { handle: 'h1' } })
-        stub_shell_list({ target => { handle: 'h1' } })
-        stub_shell_status({ target => { handle: 'h1', stdout: 'hello' } })
-
-        results = transport.batch_script([target], script_path, [5, true], {}, [])
-
-        expect(results.first.value['stdout']).to eq('hello')
-        expect(uploaded_files(run_commands)['C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'].lines.first.chomp)
-          .to eq("& 'C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.sh' '5' 'true'")
       end
     end
 
@@ -1156,30 +1126,13 @@ describe Bolt::Transport::Choria do
 
         files = uploaded_files(run_commands)
         windows_run_file = files['C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1']
-        expect(windows_run_file).to start_with("$env:MY_VAR = 'v'; function ConvertFrom-PSCustomObject")
+        expect(windows_run_file).to include("\n$env:MY_VAR = 'v'; $private:tempArgs = ")
         expect(windows_run_file).to include('& "C:\Windows\Temp\bolt-choria-test-uuid\test_script.ps1" @taskArgs')
         expect(JSON.parse(Base64.decode64(windows_run_file[/FromBase64String\('([^']*)'\)/, 1])))
           .to eq('Name' => 'value', 'Password' => 's3cret')
         expect(files['/tmp/bolt-choria-test-uuid/bolt_run.sh'])
           .to eq("rm -f -- \"$0\"\nexec /usr/bin/env MY_VAR=v /tmp/bolt-choria-test-uuid/test_script.ps1\n")
       end
-    end
-
-    it 'runs a script that is not a .ps1 with its ordinary command and without pwsh_params on a Windows target' do
-      stub_agents(target, %w[rpcutil shell], os_family: 'windows')
-      run_commands = []
-      allow(mock_rpc_client).to receive(:run) do |args|
-        run_commands << args[:command]
-        [make_shell_run_result(target)]
-      end
-      stub_shell_start({ target => { handle: 'h1' } })
-      stub_shell_list({ target => { handle: 'h1' } })
-      stub_shell_status({ target => { handle: 'h1', stdout: 'hello' } })
-
-      transport.batch_script([target], script_path, [], { pwsh_params: { 'Name' => 'value' } }, [])
-
-      expect(uploaded_files(run_commands)['C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'])
-        .to eq("& 'C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.sh'\nif (-not $?) { exit 1 }")
     end
 
     it 'uploads the run file of every platform of a batch before it starts the script on any' do
@@ -1549,9 +1502,24 @@ describe Bolt::Transport::Choria do
       expect(files).to match(
         %w[node1.example.com] => include('/tmp/bolt-choria-test-uuid/bolt_run.sh' => include('/tmp/bolt-choria-test-uuid/rubytask.rb')),
         %w[node2.example.com] => include('C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1' =>
-                                         include("& 'ruby.exe' '-S' 'C:\\Windows\\Temp\\bolt-choria-test-uuid\\rubytask.rb'"))
+                                         include(%(& 'ruby.exe' '-S' '"C:\\Windows\\Temp\\bolt-choria-test-uuid\\rubytask.rb"')))
       )
       expect(results.map(&:value)).to eq([{}, {}])
+    end
+
+    it 'adds the tmpdir to the PSModulePath of a task with extra files on a Windows target, and not the directory of the task file' do
+      stub_agents(target, %w[rpcutil shell], os_family: 'windows')
+      module_task = Bolt::Task.new('mymod::pstask', { 'files' => ['other/files/Helper.psm1'] },
+                                   [{ 'name' => 'pstask.ps1', 'path' => '/path/to/pstask.ps1' },
+                                    { 'name' => 'other/files/Helper.psm1', 'path' => '/path/to/Helper.psm1' }])
+      %w[/path/to/pstask.ps1 /path/to/Helper.psm1].each { |path| allow(File).to receive(:binread).with(path).and_return('content') }
+      runs = record_shell_runs
+
+      transport.batch_task([target], module_task, {})
+
+      run_file = uploaded_files(runs.map(&:first))['C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1']
+      expect(run_file).to include(%(\n$env:PSModulePath += ";C:\\Windows\\Temp\\bolt-choria-test-uuid"\n))
+      expect(run_file).to include('& "C:\Windows\Temp\bolt-choria-test-uuid\mymod\tasks\pstask.ps1" @taskArgs')
     end
 
     it 'sends no poll and does not sleep when no target gets past the mkdir' do

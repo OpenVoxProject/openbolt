@@ -39,36 +39,6 @@ describe 'Bolt::Transport::Choria command builders' do
     end
   end
 
-  describe '#stdin_pipe_command (POSIX)' do
-    it 'pipes data via printf without trailing newline' do
-      cmd = transport.stdin_pipe_command(target, '{"key":"value"}', '/tmp/task.sh')
-      expect(cmd).to eq("printf '%s' \\{\\\"key\\\":\\\"value\\\"\\} | /tmp/task.sh")
-    end
-
-    it 'escapes special shell characters in data' do
-      cmd = transport.stdin_pipe_command(target, 'data with $pecial & chars', 'mycmd')
-      expect(cmd).to start_with("printf '%s'")
-      expect(cmd).to end_with('| mycmd')
-    end
-  end
-
-  describe '#escape_arg (POSIX)' do
-    it 'escapes spaces' do
-      result = transport.escape_arg(target, 'arg with spaces')
-      expect(result).to eq('arg\ with\ spaces')
-    end
-
-    it 'escapes single quotes' do
-      result = transport.escape_arg(target, "it's")
-      expect(result).to eq("it\\'s")
-    end
-
-    it 'returns empty string for empty input' do
-      result = transport.escape_arg(target, '')
-      expect(result).to eq("''")
-    end
-  end
-
   describe '#join_path (POSIX)' do
     it 'uses forward slash as separator' do
       result = transport.join_path(target, '/tmp', 'bolt-dir', 'mytask.sh')
@@ -151,10 +121,10 @@ describe 'Bolt::Transport::Choria command builders' do
     end
   end
 
-  describe '#executable_command (POSIX)' do
-    it 'escapes the interpreter and the path without a call operator' do
-      cmd = transport.executable_command(target, '/tmp/my task.rb', ['/usr/bin/env', 'ruby'])
-      expect(cmd).to eq('/usr/bin/env ruby /tmp/my\ task.rb')
+  describe '#build_script_command (POSIX)' do
+    it 'escapes the interpreter, the path, and every argument, an empty one and one that is not a string included' do
+      cmd = transport.build_script_command(target, '/tmp/my script.rb', ["it's", '', 5], ['/usr/bin/env', 'my ruby'], nil, nil)
+      expect(cmd).to eq("/usr/bin/env my\\ ruby /tmp/my\\ script.rb it\\'s '' 5")
     end
   end
 
@@ -187,54 +157,59 @@ describe 'Bolt::Transport::Choria command builders' do
 
   describe '#build_task_command' do
     it 'builds a command with stdin piping when input_method is stdin' do
-      cmd = transport.build_task_command(target, '/tmp/mytask.sh', { 'key' => 'value' }, 'stdin', nil)
+      cmd = transport.build_task_command(target, '/tmp', '/tmp/mytask.sh', { 'key' => 'value' }, 'stdin', nil)
       expect(cmd).to eq("printf '%s' \\{\\\"key\\\":\\\"value\\\"\\} | /tmp/mytask.sh")
     end
 
     it 'builds a command with environment variables when input_method is environment' do
-      cmd = transport.build_task_command(target, '/tmp/mytask.sh', { 'key' => 'value' }, 'environment', nil)
+      cmd = transport.build_task_command(target, '/tmp', '/tmp/mytask.sh', { 'key' => 'value' }, 'environment', nil)
       expect(cmd).to eq('/usr/bin/env PT_key=value /tmp/mytask.sh')
     end
 
     it 'builds a command with both stdin and environment when input_method is both' do
-      cmd = transport.build_task_command(target, '/tmp/mytask.sh', { 'key' => 'value' }, 'both', nil)
+      cmd = transport.build_task_command(target, '/tmp', '/tmp/mytask.sh', { 'key' => 'value' }, 'both', nil)
       expect(cmd).to eq("printf '%s' \\{\\\"key\\\":\\\"value\\\"\\} | /usr/bin/env PT_key=value /tmp/mytask.sh")
     end
 
     it 'JSON-serializes non-string argument values for environment variables' do
-      cmd = transport.build_task_command(target, '/tmp/mytask.sh',
+      cmd = transport.build_task_command(target, '/tmp', '/tmp/mytask.sh',
                                          { 'config' => { 'nested' => true }, 'count' => 42 },
                                          'environment', nil)
       expect(cmd).to eq('/usr/bin/env PT_config=\{\"nested\":true\} PT_count=42 /tmp/mytask.sh')
     end
 
     it 'uses configured interpreter for the task file extension' do
-      cmd = transport.build_task_command(target, '/tmp/mytask.sh', {}, 'both', { '.sh' => '/opt/bash5/bin/bash' })
+      cmd = transport.build_task_command(target, '/tmp', '/tmp/mytask.sh', {}, 'both', { '.sh' => '/opt/bash5/bin/bash' })
       expect(cmd).to match(%r{/opt/bash5/bin/bash\s.*/mytask\.sh})
     end
 
     it 'uses interpreter with multiple path elements' do
-      cmd = transport.build_task_command(target, '/tmp/mytask.sh', {}, 'both', { '.sh' => ['/usr/bin/env', 'bash'] })
+      cmd = transport.build_task_command(target, '/tmp', '/tmp/mytask.sh', {}, 'both', { '.sh' => ['/usr/bin/env', 'bash'] })
       expect(cmd).to match(%r{/usr/bin/env bash\s.*/mytask\.sh})
     end
 
+    it 'escapes the interpreter and the path of the task file' do
+      cmd = transport.build_task_command(target, '/tmp/my dir', '/tmp/my dir/mytask.sh', {}, 'environment', { '.sh' => '/opt/my tools/bash' })
+      expect(cmd).to eq('/opt/my\ tools/bash /tmp/my\ dir/mytask.sh')
+    end
+
     it 'uses no interpreter when none is configured' do
-      cmd = transport.build_task_command(target, '/tmp/mytask.sh', {}, 'both', nil)
+      cmd = transport.build_task_command(target, '/tmp', '/tmp/mytask.sh', {}, 'both', nil)
       expect(cmd).to eq("printf '%s' \\{\\} | /tmp/mytask.sh")
     end
 
     it 'runs a Ruby task file directly when no interpreter is configured' do
-      cmd = transport.build_task_command(target, '/tmp/mytask.rb', { 'key' => 'value' }, 'environment', nil)
+      cmd = transport.build_task_command(target, '/tmp', '/tmp/mytask.rb', { 'key' => 'value' }, 'environment', nil)
       expect(cmd).to eq('/usr/bin/env PT_key=value /tmp/mytask.rb')
     end
 
     it 'runs the task without arguments for the powershell input_method' do
-      cmd = transport.build_task_command(target, '/tmp/mytask.ps1', { 'key' => 'value' }, 'powershell', nil)
+      cmd = transport.build_task_command(target, '/tmp', '/tmp/mytask.ps1', { 'key' => 'value' }, 'powershell', nil)
       expect(cmd).to eq('/tmp/mytask.ps1')
     end
 
     it 'refuses an unsafe parameter name for the environment input_method' do
-      expect { transport.build_task_command(target, '/tmp/mytask.sh', { 'a;id' => 'value' }, 'environment', nil) }
+      expect { transport.build_task_command(target, '/tmp', '/tmp/mytask.sh', { 'a;id' => 'value' }, 'environment', nil) }
         .to raise_error(Bolt::Error, /Unsafe environment variable name 'PT_a;id' in task argument/)
     end
   end
@@ -333,42 +308,6 @@ describe 'Bolt::Transport::Choria command builders' do
       end
     end
 
-    describe '#stdin_pipe_command' do
-      it 'generates a here-string pipe into the unchanged command' do
-        cmd = transport.stdin_pipe_command(target, '{"key":"value"}', "& 'C:\\temp\\mytask.ps1'")
-        expect(cmd).to eq("@'\n{\"key\":\"value\"}\n'@ | & 'C:\\temp\\mytask.ps1'")
-      end
-    end
-
-    describe '#executable_command' do
-      it 'starts with the call operator so PowerShell runs the quoted path' do
-        cmd = transport.executable_command(target, 'C:\temp\mytask.ps1', nil)
-        expect(cmd).to eq("& 'C:\\temp\\mytask.ps1'")
-      end
-
-      it 'puts the call operator in front of the interpreter' do
-        cmd = transport.executable_command(target, 'C:\temp\mytask.rb', ['C:\ruby\bin\ruby.exe', '-W0'])
-        expect(cmd).to eq("& 'C:\\ruby\\bin\\ruby.exe' '-W0' 'C:\\temp\\mytask.rb'")
-      end
-    end
-
-    describe '#escape_arg' do
-      it 'wraps the argument in single quotes' do
-        result = transport.escape_arg(target, 'my argument')
-        expect(result).to eq("'my argument'")
-      end
-
-      it 'escapes single quotes by doubling them' do
-        result = transport.escape_arg(target, "it's a test")
-        expect(result).to eq("'it''s a test'")
-      end
-
-      it 'doubles the curly single quotes too, since PowerShell reads them as quotes' do
-        result = transport.escape_arg(target, "it\u{2019}s \u{2018}a\u{201B}")
-        expect(result).to eq("'it\u{2019}\u{2019}s \u{2018}\u{2018}a\u{201B}\u{201B}'")
-      end
-    end
-
     describe '#join_path' do
       it 'uses backslash as separator' do
         result = transport.join_path(target, 'C:\temp', 'bolt-dir', 'mytask.ps1')
@@ -392,67 +331,100 @@ describe 'Bolt::Transport::Choria command builders' do
       end
     end
 
+    # The transport has to build the text that the PowerShell shell of the
+    # other transports sends its connection for the same file in the same
+    # directory.
+    describe 'the text of the PowerShell shell' do
+      let(:tmpdir) { 'C:\my tmp' }
+      let(:sent) { [] }
+      let(:shell) do
+        connection = double('connection', max_command_length: nil, upload_file: nil)
+        allow(connection).to receive(:execute) do |command|
+          sent << command
+          [StringIO.new, StringIO.new(+''), StringIO.new(+''), instance_double(Thread, value: 0)]
+        end
+        Bolt::Shell::Powershell.new(target, connection)
+      end
+
+      before(:each) do
+        allow(shell).to receive(:make_tmpdir).and_return(tmpdir)
+        inventory.set_config(target, %w[choria interpreters], { '.py' => ['python.exe', '-m', 'my module'], '.ps1' => 'pwsh.exe' })
+      end
+
+      # The text of the shell's run, which it sends between its version check and the removal of the tmpdir. The
+      # transport sets env vars with other statements, so the shell's are replaced by those.
+      def shell_text
+        sent.fetch(1).delete_prefix("\r\n")
+            .gsub(/^\[Environment\]::SetEnvironmentVariable\('(\w+)', .*FromBase64String\('(.*)'\)\)\)\r?\n/) do
+          value = Base64.decode64(Regexp.last_match(2)).force_encoding('UTF-8')
+          "$env:#{Regexp.last_match(1)} = #{Bolt::Shell::Powershell.quote_string(value)}; "
+        end
+      end
+
+      {
+        'a .ps1 script with arguments' => ['script.ps1', ['plain', 'with space', "it's"], {}],
+        'a .ps1 script with env vars and an entry of the interpreters option' =>
+          ['script.ps1', [], { env_vars: { 'FIRST' => "it's", 'SECOND' => 5 }, script_interpreter: true }],
+        'a .ps1 script with pwsh_params and env vars' =>
+          ['script.ps1', [], { pwsh_params: { 'Name' => "it's" }, env_vars: { 'MY_VAR' => 'v' } }],
+        'a .rb script with arguments' => ['my script.rb', ['plain', 'with space', "it's"], {}],
+        'a .rb script with pwsh_params, which only prepare the PATH for it' => ['script.rb', [], { pwsh_params: { 'Name' => 'v' } }],
+        'a .pp script' => ['script.pp', [], {}],
+        'a script with its interpreter' => ['my script.py', ['plain', 'with space'], { script_interpreter: true }]
+      }.each do |description, (script, arguments, options)|
+        it "is what #build_script_command builds for #{description}" do
+          interpreter = target.options['interpreters'][File.extname(script)] if options[:script_interpreter]
+          text = transport.build_script_command(target, "#{tmpdir}\\#{script}", arguments, interpreter, options[:env_vars], options[:pwsh_params])
+          shell.run_script("/scripts/#{script}", arguments, options)
+
+          expect(text).to eq(shell_text)
+        end
+      end
+
+      {
+        'a .ps1 task that gets its arguments as parameters' => ['task.ps1', 'powershell'],
+        'a .ps1 task that gets its arguments in the environment' => ['task.ps1', 'environment'],
+        'a .rb task that gets its arguments on stdin' => ['task.rb', 'stdin'],
+        'a .rb task that gets its arguments on stdin and in the environment' => ['task.rb', 'both'],
+        'a .rb task that gets no arguments' => ['task.rb', 'powershell'],
+        'a .pp task' => ['task.pp', 'stdin'],
+        'a task with an interpreter' => ['my task.py', 'both'],
+        'a .ps1 task that reads stdin, with an interpreter' => ['task.ps1', 'both']
+      }.each do |description, (file, input_method)|
+        it "is what #build_task_command builds for #{description}" do
+          arguments = { 'name' => "it's \u{2019}", 'config' => { 'nested' => [1, nil] }, 'count' => 5 }
+          task = Bolt::Task.new('mymod::mytask', { 'input_method' => input_method }, [{ 'name' => file, 'path' => "/tasks/#{file}" }])
+          text = transport.build_task_command(target, tmpdir, "#{tmpdir}\\#{file}", arguments, input_method, target.options['interpreters'])
+          shell.run_task(task, arguments)
+
+          expect(text).to eq(shell_text)
+        end
+      end
+
+      it 'is what #build_task_command builds for a .ps1 task that reads stdin, without an interpreter' do
+        inventory.set_config(target, %w[choria interpreters], {})
+        text = transport.build_task_command(target, tmpdir, "#{tmpdir}\\task.ps1", {}, 'stdin', target.options['interpreters'])
+        shell.run_task(Bolt::Task.new('mymod::mytask', { 'input_method' => 'stdin' }, [{ 'name' => 'task.ps1', 'path' => '/tasks/task.ps1' }]), {})
+
+        expect(text).to eq(shell_text)
+      end
+    end
+
+    describe '#build_script_command' do
+      it 'passes arguments that are not strings as strings' do
+        cmd = transport.build_script_command(target, 'C:\temp\script.rb', [5, true], nil, nil, nil)
+        expect(cmd).to include(%(& 'ruby.exe' '-S' '"C:\\temp\\script.rb"' '5' 'true'\n))
+      end
+    end
+
     describe '#build_task_command' do
-      it 'builds a command with PowerShell syntax for stdin piping' do
-        cmd = transport.build_task_command(target, 'C:\temp\mytask.ps1',
-                                           { 'key' => 'value' }, 'stdin', nil)
-        expect(cmd).to eq("@'\n{\"key\":\"value\"}\n'@ | & 'C:\\temp\\mytask.ps1'")
-      end
-
-      it 'builds a command with $env: syntax for environment input_method' do
-        cmd = transport.build_task_command(target, 'C:\temp\mytask.ps1',
-                                           { 'key' => 'value' }, 'environment', nil)
-        expect(cmd).to eq("$env:PT_key = 'value'; & 'C:\\temp\\mytask.ps1'")
-      end
-
-      it 'builds a command with both stdin and environment for both input_method' do
-        cmd = transport.build_task_command(target, 'C:\temp\mytask.ps1',
-                                           { 'key' => 'value' }, 'both', nil)
-        expect(cmd).to eq("@'\n{\"key\":\"value\"}\n'@ | & { $env:PT_key = 'value'; $input | & 'C:\\temp\\mytask.ps1' }")
-      end
-
-      it 'starts a Ruby task file with ruby.exe -S when no interpreter is configured, like WinRM does' do
-        cmd = transport.build_task_command(target, 'C:\temp\mytask.rb', { 'key' => 'value' }, 'environment', nil)
-        expect(cmd).to eq("$env:PT_key = 'value'; & 'ruby.exe' '-S' 'C:\\temp\\mytask.rb'")
-      end
-
-      it 'starts a Puppet task file with puppet.bat apply when no interpreter is configured, like WinRM does' do
-        cmd = transport.build_task_command(target, 'C:\temp\mytask.pp', { 'key' => 'value' }, 'environment', nil)
-        expect(cmd).to eq("$env:PT_key = 'value'; & 'puppet.bat' 'apply' 'C:\\temp\\mytask.pp'")
-      end
-
-      it 'passes the arguments as named parameters for the powershell input_method' do
-        arguments = { 'name' => "it's", 'config' => { 'nested' => true }, '_task' => 'mymod::mytask' }
-        cmd = transport.build_task_command(target, 'C:\temp\mytask.ps1', arguments, 'powershell', nil)
-
-        encoded = cmd[/FromBase64String\('([^']*)'\)/, 1]
-        expect(JSON.parse(Base64.decode64(encoded))).to eq(arguments)
-        expect(cmd).to include('function Get-ContentAsJson')
-        expect(cmd).to include('& "C:\temp\mytask.ps1" @taskArgs')
-        expect(cmd).not_to include('$env:PT_')
-      end
-
-      it 'defines the JSON functions before the script calls them for the powershell input_method' do
-        cmd = transport.build_task_command(target, 'C:\temp\mytask.ps1', { 'name' => 'value' }, 'powershell', nil)
-
-        first_call = cmd.index('$private:tempArgs = Get-ContentAsJson')
-        expect(cmd.index('function ConvertFrom-PSCustomObject')).to be < first_call
-        expect(cmd.index('function Get-ContentAsJson')).to be < first_call
-      end
-
       it 'matches the .ps1 extension in any case for the powershell input_method' do
-        cmd = transport.build_task_command(target, 'C:\temp\MYTASK.PS1', { 'name' => 'value' }, 'powershell', nil)
+        cmd = transport.build_task_command(target, 'C:\temp', 'C:\temp\MYTASK.PS1', { 'name' => 'value' }, 'powershell', nil)
         expect(cmd).to include('& "C:\temp\MYTASK.PS1" @taskArgs')
       end
 
-      it 'runs a task file other than .ps1 without arguments for the powershell input_method' do
-        cmd = transport.build_task_command(target, 'C:\temp\mytask.rb', { 'name' => 'value' }, 'powershell',
-                                           { '.rb' => 'C:\ruby\bin\ruby.exe' })
-        expect(cmd).to eq("& 'C:\\ruby\\bin\\ruby.exe' 'C:\\temp\\mytask.rb'")
-      end
-
       it 'refuses an unsafe parameter name for the both input_method' do
-        expect { transport.build_task_command(target, 'C:\temp\mytask.ps1', { 'a b' => 'value' }, 'both', nil) }
+        expect { transport.build_task_command(target, 'C:\temp', 'C:\temp\mytask.ps1', { 'a b' => 'value' }, 'both', nil) }
           .to raise_error(Bolt::Error, /Unsafe environment variable name 'PT_a b' in task argument/)
       end
     end

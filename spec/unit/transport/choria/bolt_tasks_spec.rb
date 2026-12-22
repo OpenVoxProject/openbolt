@@ -238,16 +238,19 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
       expect(results.find { |result| result.target == target }.value).to eq('result' => 'ok')
     end
 
-    it 'downloads and starts a .ps1 task without an input method on a Windows target with an interpreters entry for .ps1 files' do
-      inventory.set_config(target2, %w[choria interpreters], { '.ps1' => 'pwsh' })
-      ps1_task = Bolt::Task.new('mymod::crosstask', {}, [{ 'name' => 'crosstask.ps1', 'path' => '/path/to/crosstask.ps1' }])
-      requests = stub_bolt_tasks_job
+    { 'no input method' => [{}, 'powershell'],
+      'the environment input method' => [{ 'input_method' => 'environment' }, 'environment'] }.each do |description, (metadata, input_method)|
+      it "downloads and starts a .ps1 task with #{description} on a Windows target with an interpreters entry for .ps1 files" do
+        inventory.set_config(target2, %w[choria interpreters], { '.ps1' => 'pwsh' })
+        ps1_task = Bolt::Task.new('mymod::crosstask', metadata, [{ 'name' => 'crosstask.ps1', 'path' => '/path/to/crosstask.ps1' }])
+        requests = stub_bolt_tasks_job
 
-      result = transport.batch_task([target2], ps1_task, {}).first
+        result = transport.batch_task([target2], ps1_task, {}).first
 
-      expect(result.value).to eq('result' => 'ok')
-      expect(requests.filter_map { |request| request[:action] unless request[:action] == :task_status }).to eq(%i[download run_no_wait])
-      expect(requests.find { |request| request[:action] == :run_no_wait }).to include(input_method: 'powershell')
+        expect(result.value).to eq('result' => 'ok')
+        expect(requests.filter_map { |request| request[:action] unless request[:action] == :task_status }).to eq(%i[download run_no_wait])
+        expect(requests.find { |request| request[:action] == :run_no_wait }).to include(input_method: input_method)
+      end
     end
 
     it 'refuses a .ps1 task with the powershell input method on a POSIX target with an interpreters entry for .ps1 files' do

@@ -176,14 +176,14 @@ module Bolt
       # it. A pipeline doesn't, since exec would run printf as its own
       # process with the task input in its arguments. On Windows the content
       # runs in a script block, which would hide a failing last command from
-      # powershell.exe, so it exits 1 then, as the command itself would.
+      # powershell.exe, so it ends by exiting with that command's exit code.
       #
       # @param target [Bolt::Target] Used for platform detection
       # @param command [String] The command the run file contains
       # @param pipeline [Boolean] Whether the command is a pipeline, default is false
       # @return [String] File content
       def run_file_content(target, command, pipeline: false)
-        return "#{command}\nif (-not $?) { exit 1 }" if windows_target?(target)
+        return Bolt::Shell::Powershell::Snippets.exit_on_failure(command) if windows_target?(target)
 
         "rm -f -- \"$0\"\n#{'exec ' unless pipeline}#{command}\n"
       end
@@ -214,52 +214,14 @@ module Bolt
       def prepend_env_vars(target, command, env_vars, context)
         return command unless env_vars&.any?
 
+        env_vars.each_key { |key| validate_env_key!(key, context) }
         if windows_target?(target)
-          "#{powershell_env_statements(env_vars, context)}; #{command}"
+          statements = env_vars.map { |key, val| "$env:#{key} = '#{ps_escape(val.to_s)}'" }
+          [*statements, command].join('; ')
         else
-          env_vars.each_key { |key| validate_env_key!(key, context) }
           env_str = env_vars.map { |key, val| "#{key}=#{Shellwords.shellescape(val)}" }.join(' ')
           "/usr/bin/env #{env_str} #{command}"
         end
-      end
-
-      # Build the PowerShell statements that set environment variables,
-      # after validating each name.
-      #
-      # @param env_vars [Hash{String => Object}] Variable names to values, which become strings
-      # @param context [String] Description for error messages (e.g., 'task argument')
-      # @return [String] The statements joined with '; '
-      def powershell_env_statements(env_vars, context)
-        env_vars.each_key { |key| validate_env_key!(key, context) }
-        env_vars.map { |key, val| "$env:#{key} = '#{ps_escape(val.to_s)}'" }.join('; ')
-      end
-
-      # Build a command that pipes data to another command via stdin.
-      #
-      # @param target [Bolt::Target] Used for platform detection
-      # @param data [String] Data to pipe (typically JSON task arguments)
-      # @param command [String] The command to receive stdin, which on Windows must
-      #   be a PowerShell command such as one from executable_command
-      # @return [String] Shell command with stdin piping
-      def stdin_pipe_command(target, data, command)
-        if windows_target?(target)
-          # Use a here-string (@'...'@) to avoid escaping issues with
-          # large JSON payloads. Its content is literal as long as no line
-          # starts with a single quote character and @, which single-line
-          # JSON never does.
-          "@'\n#{data}\n'@ | #{command}"
-        else
-          "printf '%s' #{Shellwords.shellescape(data)} | #{command}"
-        end
-      end
-
-      # Escape a value for use as a shell argument on the target platform.
-      #
-      # @param target [Bolt::Target] Used for platform detection
-      # @param str [Object] The value to escape, turned into a string first
-      # @return [String] Escaped string (single-quoted on Windows, sh-escaped on POSIX)
-      def escape_arg(target, str)
-        windows_target?(target) ? "'#{ps_escape(str.to_s)}'" : Shellwords.shellescape(str)
       end
 
       # Join path segments using the target platform's separator.
@@ -308,30 +270,17 @@ module Bolt
         Bolt::Util.escape_powershell_single_quotes(str)
       end
 
-      # Build the command that runs an executable, through the interpreter
-      # when one is given. On Windows it starts with the call operator,
-      # since PowerShell treats a quoted path as a string.
-      #
-      # @param target [Bolt::Target] Used for platform detection
-      # @param path [String] Absolute path to the executable on the remote node
-      # @param interpreter [String, Array<String>, nil] Interpreter command, or nil to run the file directly
-      # @return [String] Shell command
-      def executable_command(target, path, interpreter)
-        command = (Array(interpreter) + [path]).map { |part| escape_arg(target, part) }.join(' ')
-        windows_target?(target) ? "& #{command}" : command
-      end
-
-      # Whether a task file gets its arguments as named PowerShell parameters
-      # on the target, which is a .ps1 file with the powershell input method
-      # on a Windows target, like with the WinRM transport. A task like that
-      # starts without an entry of the interpreters option.
+      # Whether a task file runs inside the job's own PowerShell instead of in
+      # a process of its own, which is a .ps1 file on a Windows target that
+      # does not get its arguments on stdin, like with the PowerShell shell. A
+      # task like that starts without an entry of the interpreters option.
       #
       # @param target [Bolt::Target] Used for platform detection
       # @param path [String] Path to the task file
       # @param input_method [String] The task's input method
       # @return [Boolean]
-      def powershell_parameters?(target, path, input_method)
-        input_method == 'powershell' && windows_target?(target) && powershell_file?(path)
+      def runs_in_powershell?(target, path, input_method)
+        windows_target?(target) && powershell_file?(path) && !Bolt::Task::STDIN_METHODS.include?(input_method)
       end
 
       # Whether a file is a PowerShell script, by its extension.
@@ -342,65 +291,72 @@ module Bolt
         File.extname(path).casecmp?('.ps1')
       end
 
-      # Build the command that runs a PowerShell script with the arguments as
-      # its named parameters, like the PowerShell shell does for a task and
-      # for a script with pwsh_params.
+      # Build the full command string for script execution via the shell
+      # agent. On Windows it is the text that the PowerShell shell builds.
       #
-      # @param path [String] Absolute path to the .ps1 file on the remote node
-      # @param arguments [Hash] Parameter names to values
-      # @return [String] PowerShell command
-      def powershell_params_command(path, arguments)
-        Bolt::Shell::Powershell::Snippets.json_functions +
-          Bolt::Shell::Powershell::Snippets.ps_task(path, arguments)
+      # @param target [Bolt::Target] Used for platform detection
+      # @param remote_path [String] Absolute path to the script on the remote node
+      # @param arguments [Array] Arguments of the script, which become strings
+      # @param interpreter [String, Array<String>, nil] Interpreter command, or nil to start the script without one
+      # @param env_vars [Hash{String => Object}, nil] Variable names to values, which become strings
+      # @param pwsh_params [Hash, nil] Named parameters, which only a .ps1 script on a Windows target gets
+      # @return [String] The fully constructed shell command
+      def build_script_command(target, remote_path, arguments, interpreter, env_vars, pwsh_params)
+        unless windows_target?(target)
+          command = Shellwords.shelljoin([*interpreter, remote_path, *arguments])
+          return prepend_env_vars(target, command, env_vars, 'run_script env_vars')
+        end
+
+        command = if powershell_file?(remote_path) && pwsh_params
+                    Bolt::Shell::Powershell::Snippets.ps_task(remote_path, pwsh_params)
+                  elsif powershell_file?(remote_path)
+                    Bolt::Shell::Powershell::Snippets.run_script(arguments, remote_path)
+                  elsif interpreter
+                    program, *program_args = [*interpreter, remote_path, *arguments]
+                    Bolt::Shell::Powershell.execute_process(program, Bolt::Shell::Powershell.escape_arguments(program_args))
+                  else
+                    program, program_args = Bolt::Shell::Powershell.process_from_extension(remote_path)
+                    Bolt::Shell::Powershell.execute_process(program, program_args + Bolt::Shell::Powershell.escape_arguments(arguments))
+                  end
+        command = prepend_env_vars(target, command, env_vars, 'run_script env_vars')
+        pwsh_params ? "#{Bolt::Shell::Powershell::Snippets.shell_init}\r\n#{command}" : command
       end
 
       # Build the full command string for task execution via the shell agent,
       # handling interpreter selection, environment variable injection, and
-      # stdin piping.
+      # stdin piping. On Windows it is the text that the PowerShell shell
+      # builds.
       #
       # @param target [Bolt::Target] Target (used for platform detection)
+      # @param tmpdir [String] Absolute path to the tmpdir on the remote node, where a task on Windows finds PowerShell modules
       # @param remote_task_path [String] Absolute path to the task executable on the remote node
       # @param arguments [Hash] Task parameter names to values
       # @param input_method [String] How to pass arguments: 'stdin', 'environment', 'both', or 'powershell'
       # @param interpreter_options [Hash{String => String}] File extension to interpreter path mapping
       # @return [String] The fully constructed shell command
-      def build_task_command(target, remote_task_path, arguments, input_method, interpreter_options)
-        if powershell_parameters?(target, remote_task_path, input_method)
-          # The arguments become the script's named parameters, like they
-          # do with the WinRM transport
-          return powershell_params_command(remote_task_path, arguments)
-        end
-
+      def build_task_command(target, tmpdir, remote_task_path, arguments, input_method, interpreter_options)
         interpreter = select_interpreter(remote_task_path, interpreter_options)
-        # Without an entry in the interpreters option, a Ruby or Puppet task
-        # file starts on Windows like it does over WinRM.
-        if interpreter.nil? && windows_target?(target)
-          interpreter = { '.rb' => %w[ruby.exe -S], '.pp' => %w[puppet.bat apply] }[File.extname(remote_task_path).downcase]
-        end
-        cmd = executable_command(target, remote_task_path, interpreter)
+        env_vars = envify_params(arguments) if Bolt::Task::ENVIRONMENT_METHODS.include?(input_method)
+        stdin = arguments.to_json if Bolt::Task::STDIN_METHODS.include?(input_method)
 
-        needs_env = Bolt::Task::ENVIRONMENT_METHODS.include?(input_method)
-        needs_stdin = Bolt::Task::STDIN_METHODS.include?(input_method)
-
-        if needs_env && needs_stdin && windows_target?(target)
-          # On Windows, piping stdin into a multi-statement command
-          # requires a script block. Pipeline data doesn't automatically
-          # flow through a script block to inner commands, so we
-          # explicitly forward $input via a pipe.
-          env_statements = powershell_env_statements(envify_params(arguments), 'task argument')
-          cmd = stdin_pipe_command(target, arguments.to_json,
-                                   "& { #{env_statements}; $input | #{cmd} }")
-        else
-          if needs_env
-            cmd = prepend_env_vars(target, cmd, envify_params(arguments), 'task argument')
-          end
-
-          if needs_stdin
-            cmd = stdin_pipe_command(target, arguments.to_json, cmd)
-          end
+        unless windows_target?(target)
+          command = prepend_env_vars(target, Shellwords.shelljoin([*interpreter, remote_task_path]), env_vars, 'task argument')
+          return stdin ? "printf '%s' #{Shellwords.shellescape(stdin)} | #{command}" : command
         end
 
-        cmd
+        command = if runs_in_powershell?(target, remote_task_path, input_method)
+                    Bolt::Shell::Powershell.run_ps_task(remote_task_path, arguments, input_method)
+                  elsif interpreter
+                    program, *program_args = [*interpreter, remote_task_path]
+                    Bolt::Shell::Powershell.execute_process(program, program_args, stdin)
+                  else
+                    Bolt::Shell::Powershell.execute_process(*Bolt::Shell::Powershell.process_from_extension(remote_task_path), stdin)
+                  end
+        [
+          Bolt::Shell::Powershell::Snippets.shell_init,
+          Bolt::Shell::Powershell::Snippets.append_ps_module_path(tmpdir),
+          prepend_env_vars(target, command, env_vars, 'task argument')
+        ].join("\n")
       end
 
       # Convert task arguments to PT_-prefixed environment variable hash.
