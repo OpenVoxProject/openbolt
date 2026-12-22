@@ -47,9 +47,9 @@ describe Bolt::Shell::Powershell do
     end
   end
 
-  describe "#quote_string" do
+  describe ".quote_string" do
     it "doubles every single quote character, the curly ones included" do
-      expect(shell.quote_string("it's \u{2018}a\u{2019}")).to eq("'it''s \u{2018}\u{2018}a\u{2019}\u{2019}'")
+      expect(described_class.quote_string("it's \u{2018}a\u{2019}")).to eq("'it''s \u{2018}\u{2018}a\u{2019}\u{2019}'")
     end
   end
 
@@ -81,23 +81,23 @@ describe Bolt::Shell::Powershell do
     end
   end
 
-  describe "#process_from_extension" do
+  describe ".process_from_extension" do
     it "starts a .ps1 file in a powershell.exe that bypasses the execution policy, whatever the case of the extension" do
-      expect(shell.process_from_extension('C:\my dir\task.PS1')).to eq(
+      expect(described_class.process_from_extension('C:\my dir\task.PS1')).to eq(
         ['powershell.exe', ['-NoProfile', '-NonInteractive', '-NoLogo', '-ExecutionPolicy', 'Bypass', '-File', 'C:\my dir\task.PS1']]
       )
     end
 
     it "starts a .pp file with puppet.bat apply" do
-      expect(shell.process_from_extension('C:\my dir\task.pp')).to eq(['puppet.bat', ['apply', '"C:\my dir\task.pp"']])
+      expect(described_class.process_from_extension('C:\my dir\task.pp')).to eq(['puppet.bat', ['apply', '"C:\my dir\task.pp"']])
     end
 
     it "starts any other file through cmd.exe, which runs it by its file type association" do
-      expect(shell.process_from_extension('C:\my dir\task.py')).to eq(['cmd.exe', ['/c', '"C:\my dir\task.py"']])
+      expect(described_class.process_from_extension('C:\my dir\task.py')).to eq(['cmd.exe', ['/c', '"C:\my dir\task.py"']])
     end
   end
 
-  describe "#execute_process" do
+  describe ".execute_process" do
     # The text around the command, which sets up the console and exits with the program's exit code
     def process_script(command)
       <<~PS
@@ -115,18 +115,30 @@ describe Bolt::Shell::Powershell do
     end
 
     it "calls the program with every argument in single quotes" do
-      expect(shell.execute_process('ruby.exe', ['-S', "it's.rb"])).to eq(process_script("& 'ruby.exe' '-S' 'it''s.rb'"))
+      expect(described_class.execute_process('ruby.exe', ['-S', "it's.rb"])).to eq(process_script("& 'ruby.exe' '-S' 'it''s.rb'"))
     end
 
     it "pipes stdin to the program from a here-string that starts and ends on lines of its own" do
-      expect(shell.execute_process('ruby.exe', ['task.rb'], '{"name":"it\'s"}')).to eq(
+      expect(described_class.execute_process('ruby.exe', ['task.rb'], '{"name":"it\'s"}')).to eq(
         process_script("$command_stdin = @'\n{\"name\":\"it's\"}\n'@\n\n$command_stdin | & 'ruby.exe' 'task.rb'\n")
       )
     end
 
     it "keeps the quotes of a program path that is already quoted" do
-      expect(shell.execute_process("'C:\\my dir\\ruby.exe'", ['task.rb'])).to eq(process_script("& 'C:\\my dir\\ruby.exe' 'task.rb'"))
-      expect(shell.execute_process('"C:\my dir\ruby.exe"', ['task.rb'])).to eq(process_script("& \"C:\\my dir\\ruby.exe\" 'task.rb'"))
+      expect(described_class.execute_process("'C:\\my dir\\ruby.exe'", ['task.rb'])).to eq(process_script("& 'C:\\my dir\\ruby.exe' 'task.rb'"))
+      expect(described_class.execute_process('"C:\my dir\ruby.exe"', ['task.rb'])).to eq(process_script("& \"C:\\my dir\\ruby.exe\" 'task.rb'"))
+    end
+  end
+
+  describe ".run_ps_task" do
+    it "gives a task its arguments as named parameters only for the powershell input method" do
+      arguments = { 'name' => "it's" }
+
+      text = described_class.run_ps_task('C:\my tmp\task.ps1', arguments, 'powershell')
+      expect(text).to include('& "C:\my tmp\task.ps1" @taskArgs')
+      expect(JSON.parse(base64_value(text))).to eq(arguments)
+      expect(described_class.run_ps_task('C:\my tmp\task.ps1', arguments, 'environment'))
+        .to eq('try { & "C:\my tmp\task.ps1" } catch { Write-Error $_.Exception; exit 1 }')
     end
   end
 
@@ -227,32 +239,41 @@ describe Bolt::Shell::Powershell do
     end
   end
 
-  describe "#validate_extensions" do
+  describe ".validate_extensions" do
     it "fails if the extension isn't in the list" do
       ext = File.extname('foo.bar')
-      expect { shell.validate_extensions(ext) }.to raise_error(/File extension \.bar is not enabled/)
+      expect { described_class.validate_extensions(target, ext) }.to raise_error(/File extension \.bar is not enabled/)
     end
 
     it "fails if there is no extension" do
       ext = File.extname('foo')
-      expect { shell.validate_extensions(ext) }.to raise_error(/File extension  is not enabled/)
+      expect { described_class.validate_extensions(target, ext) }.to raise_error(/File extension  is not enabled/)
+    end
+
+    it "names the option of the target's own transport in the error" do
+      { target => 'winrm', inventory.get_target('ssh://bar.example.com') => 'ssh' }.each do |each_target, transport|
+        expect { described_class.validate_extensions(each_target, '.py') }.to raise_error(Bolt::Node::FileError) { |error|
+          expect(error.message).to eq("File extension .py is not enabled, to run it please add to '#{transport}: extensions'")
+          expect(error.issue_code).to eq('FILETYPE_ERROR')
+        }
+      end
     end
 
     it "allows the extension if it's in the list" do
       ext = File.extname('foo.rb')
-      expect(shell.validate_extensions(ext)).to be_nil
+      expect(described_class.validate_extensions(target, ext)).to be_nil
     end
 
     it "allows the extension if it's in the list without a dot" do
       inventory.set_config(target, [target.transport, 'extensions'], ['py'])
       ext = File.extname('foo.py')
-      expect(shell.validate_extensions(ext)).to be_nil
+      expect(described_class.validate_extensions(target, ext)).to be_nil
     end
 
     it "allows the extension if an interpreter is specified for it" do
       inventory.set_config(target, [target.transport, 'interpreters'], '.py' => 'C:\python.exe')
       ext = File.extname('foo.py')
-      expect(shell.validate_extensions(ext)).to be_nil
+      expect(described_class.validate_extensions(target, ext)).to be_nil
     end
   end
 
