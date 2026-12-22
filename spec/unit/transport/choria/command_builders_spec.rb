@@ -74,6 +74,39 @@ describe 'Bolt::Transport::Choria command builders' do
       result = transport.join_path(target, '/tmp', 'bolt-dir', 'mytask.sh')
       expect(result).to eq('/tmp/bolt-dir/mytask.sh')
     end
+
+    [nil, ''].each do |part|
+      it "raises for a #{part.inspect} part" do
+        expect { transport.join_path(target, '/tmp', part) }.to raise_error(Bolt::Error, /Cannot build a path from/)
+      end
+    end
+  end
+
+  describe '#cleanup_dir_command (POSIX)' do
+    [nil, '', '/', '/tmp', '/tmp/', '/var/tmp/bolt-choria-test-uuid', '/tmp/bolt-choria-test-uuid/../x', '/tmp/bolt-choria-',
+     '/tmp/bolt-choria-a b'].each do |path|
+      it "refuses to build a removal of #{path.inspect}" do
+        expect { transport.cleanup_dir_command(target, path) }.to raise_error(Bolt::Error, /Refusing to remove/)
+      end
+    end
+
+    { nil => '/bolt-choria-test-uuid', 'reltmp' => 'reltmp/bolt-choria-test-uuid' }.each do |tmpdir, path|
+      it "refuses to build a removal of #{path.inspect} when the tmpdir option is #{tmpdir.inspect}" do
+        inventory.set_config(target, %w[choria tmpdir], tmpdir)
+
+        expect { transport.cleanup_dir_command(target, path) }.to raise_error(Bolt::Error, /Refusing to remove/)
+      end
+    end
+  end
+
+  describe '#remove_job_dirs_command (POSIX)' do
+    let(:handle) { '0f8fad5b-d9cb-469f-a165-70867728950e' }
+
+    ['', '../x', 'a/b'].each do |bad_handle|
+      it "refuses to build a removal for the handle #{bad_handle.inspect}" do
+        expect { transport.remove_job_dirs_command(target, [handle, bad_handle]) }.to raise_error(Bolt::Error, /Refusing to remove/)
+      end
+    end
   end
 
   describe '#make_dir_command (POSIX)' do
@@ -243,9 +276,28 @@ describe 'Bolt::Transport::Choria command builders' do
     end
 
     describe '#cleanup_dir_command' do
-      it 'generates a PowerShell Remove-Item command' do
-        cmd = transport.cleanup_dir_command(target, 'C:\Windows\Temp\bolt-test')
-        expect(cmd).to eq("Remove-Item -Recurse -Force -Path 'C:\\Windows\\Temp\\bolt-test'")
+      it 'generates a PowerShell Remove-Item command for the literal path' do
+        cmd = transport.cleanup_dir_command(target, 'C:\Windows\Temp\bolt-choria-test-uuid')
+        expect(cmd).to eq("Remove-Item -LiteralPath 'C:\\Windows\\Temp\\bolt-choria-test-uuid' -Recurse -Force")
+      end
+
+      it 'removes a generated tmpdir under a configured tmpdir with forward slashes' do
+        inventory.set_config(target, %w[choria tmpdir], 'D:/bolt/tmp')
+
+        expect(transport.cleanup_dir_command(target, 'D:\bolt\tmp\bolt-choria-test-uuid'))
+          .to eq("Remove-Item -LiteralPath 'D:\\bolt\\tmp\\bolt-choria-test-uuid' -Recurse -Force")
+      end
+
+      ['C:\Windows\Temp'].each do |path|
+        it "refuses to build a removal of #{path.inspect}" do
+          expect { transport.cleanup_dir_command(target, path) }.to raise_error(Bolt::Error, /Refusing to remove/)
+        end
+      end
+    end
+
+    describe '#remove_job_dirs_command' do
+      it 'refuses to build a removal for a handle that is not a UUID' do
+        expect { transport.remove_job_dirs_command(target, ['../x']) }.to raise_error(Bolt::Error, /Refusing to remove/)
       end
     end
 
@@ -315,6 +367,12 @@ describe 'Bolt::Transport::Choria command builders' do
       it 'uses backslash as separator' do
         result = transport.join_path(target, 'C:\temp', 'bolt-dir', 'mytask.ps1')
         expect(result).to eq('C:\temp\bolt-dir\mytask.ps1')
+      end
+
+      [nil, ''].each do |part|
+        it "raises for a #{part.inspect} part" do
+          expect { transport.join_path(target, 'C:\temp', part) }.to raise_error(Bolt::Error, /Cannot build a path from/)
+        end
       end
     end
 

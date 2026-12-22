@@ -7,14 +7,12 @@ describe 'Bolt::Transport::Choria helpers' do
   include_context 'choria transport'
 
   describe '#build_result' do
-    it 'builds a successful command Result with stdout, stderr, and exit_code' do
+    it 'builds a successful command Result with stdout, stderr, merged_output, and exit_code in the order of the other transports' do
       output = { stdout: 'hello', stderr: 'warn', exitcode: 0 }
       result = transport.build_result(target, output, action: 'command', name: 'echo hello', position: [])
 
       expect(result.ok?).to be true
-      expect(result.value['stdout']).to eq('hello')
-      expect(result.value['stderr']).to eq('warn')
-      expect(result.value['exit_code']).to eq(0)
+      expect(result.value.to_a).to eq([%w[stdout hello], %w[stderr warn], %w[merged_output hellowarn], ['exit_code', 0]])
     end
 
     it 'builds a successful script Result with stdout, stderr, and exit_code' do

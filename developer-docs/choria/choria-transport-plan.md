@@ -62,7 +62,7 @@ Choria's pub/sub model doesn't fit the persistent connection/shell abstraction
 that `Simple` assumes. Each operation:
 
 1. Configures the MCollective client (one-time setup)
-2. Discovers agents on target nodes (cached after first contact)
+2. Discovers agents on target nodes (see [Agent Discovery](#agent-discovery))
 3. Partitions targets by agent availability, emitting errors for incapable ones
 4. Performs the operation on capable targets
 5. Returns per-target results
@@ -74,7 +74,9 @@ On first contact with a target, two RPC calls discover what's available:
 1. `rpcutil.agent_inventory` returns the list of installed agents with versions
 2. `rpcutil.get_fact(os.family)` returns the OS family for platform dispatch
 
-Results are cached per target for the transport instance's lifetime.
+Results are cached per target for the transport instance's lifetime. A
+target that is not known to have the agent an operation needs is asked for
+its agents again.
 
 ### Thread Safety
 

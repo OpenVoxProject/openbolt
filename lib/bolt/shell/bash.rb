@@ -7,6 +7,9 @@ module Bolt
   class Shell
     class Bash < Shell
       CHUNK_SIZE = 4096
+      NOEXEC_HINT = "\n\nThis might be caused by the default tmpdir being mounted " \
+                    "using 'noexec'. See https://docs.openvoxproject.org/openbolt/latest/troubleshooting.html" \
+                    "#my-task-fails-with-a-permission-denied-error-noexec-issue for details and workarounds."
 
       def initialize(target, conn)
         super
@@ -485,11 +488,8 @@ module Bolt
         when 0
           @logger.trace { "Command `#{command_str}` returned successfully" }
         when 126
-          msg = "\n\nThis might be caused by the default tmpdir being mounted " \
-            "using 'noexec'. See https://docs.openvoxproject.org/openbolt/latest/troubleshooting.html" \
-            "#my-task-fails-with-a-permission-denied-error-noexec-issue for details and workarounds."
-          result_output.stderr        << msg
-          result_output.merged_output << msg
+          result_output.stderr        << NOEXEC_HINT
+          result_output.merged_output << NOEXEC_HINT
           @logger.trace { "Command #{command_str} failed with exit code #{result_output.exit_code}" }
         else
           @logger.trace { "Command #{command_str} failed with exit code #{result_output.exit_code}" }

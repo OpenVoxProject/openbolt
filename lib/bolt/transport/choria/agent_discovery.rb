@@ -12,17 +12,20 @@ module Bolt
       # Discover agents and detect OS on targets via two batched RPC calls
       # (agent_inventory for agents+versions, get_fact for os.family).
       # Populates @agent_cache with { agents: [...], os: 'redhat' | 'windows' | ... }.
+      # Every target is asked for its agents, also one that is in the cache
+      # already. Only a target that is in the cache afterward without a
+      # platform is asked for the fact, so a target that is asked again
+      # keeps the platform it has.
       #
       # @param targets [Array<Bolt::Target>] Targets to discover agents on
-      # @return [Hash{Bolt::Target => Hash}] What discover_agent_list returns for the uncached
-      #   targets, or an empty hash when every target was already discovered.
+      # @return [Hash{Bolt::Target => Hash}] What discover_agent_list returns, or an empty
+      #   hash when no target is given.
       def discover_agents(targets)
-        uncached = targets.reject { |target| discovered?(target) }
-        return {} if uncached.empty?
+        return {} if targets.empty?
 
-        logger.debug { "Discovering agents on #{target_count(uncached)}" }
-        failures = discover_agent_list(uncached)
-        discover_os_family(uncached)
+        logger.debug { "Discovering agents on #{target_count(targets)}" }
+        failures = discover_agent_list(targets)
+        discover_os_family(targets - failures.keys)
         failures
       end
 
@@ -45,7 +48,7 @@ module Bolt
       # @return [Hash{Bolt::Target => Hash}] The error output of each target that did not answer,
       #   answered with an RPC error or answered without an agent list, or of every target when
       #   the call failed as a whole, such as when the client could not connect. An empty hash
-      #   when discovery itself raises, which leaves those targets undiscovered.
+      #   when discovery itself raises, which leaves the cache entries of those targets as they were.
       def discover_agent_list(targets)
         response = rpc_request('rpcutil', targets, 'rpcutil.agent_inventory') do |client|
           client.agent_inventory
@@ -64,7 +67,14 @@ module Bolt
                                              'bolt/choria-missing-data')
             next
           end
-          @agent_cache[sender] = { agents: agents }
+          # The new agent list must go into the existing entry and keep the
+          # platform it knows. Another operation on the same target, started by
+          # background() or parallelize(), reads the platform from this entry
+          # while this discovery is under way. If the entry were replaced by one
+          # without the platform, that operation would build POSIX commands for
+          # a Windows node until the fact request answers, and for good when it
+          # does not answer.
+          @agent_cache[sender] = (@agent_cache[sender] || {}).merge(agents: agents)
           logger.debug { "Discovered agents on #{sender}: #{agents.join(', ')}" }
         end
         response[:errors].merge(malformed)
@@ -80,11 +90,15 @@ module Bolt
       #
       # @param targets [Array<Bolt::Target>] Targets to detect OS on
       def discover_os_family(targets)
-        # Only fetch OS for targets that responded to agent_inventory
-        responded = targets.select { |target| discovered?(target) }
-        return if responded.empty?
+        # Only a target that answered agent_inventory, now or earlier, and
+        # whose platform isn't known yet is asked
+        undetected = targets.select do |target|
+          entry = @agent_cache[choria_identity(target)]
+          entry && !entry.key?(:os)
+        end
+        return if undetected.empty?
 
-        response = rpc_request('rpcutil', responded, 'rpcutil.get_fact') do |client|
+        response = rpc_request('rpcutil', undetected, 'rpcutil.get_fact') do |client|
           client.get_fact(fact: 'os.family')
         end
         response[:errors].each { |target, output|

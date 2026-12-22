@@ -83,6 +83,20 @@ describe Bolt::Transport::Choria do
     end
   end
 
+  it 'gives a command and a script merged_output, with stdout followed by stderr' do
+    command = 'echo hello; echo goodbye 1>&2'
+    expect(runner.run_command(target, command)['merged_output']).to eq("hello\ngoodbye\n")
+    with_tempfile_containing('script', "#!/bin/sh\n#{command}\n", '.sh') do |file|
+      expect(runner.batch_script([target], file.path, []).first['merged_output']).to eq("hello\ngoodbye\n")
+    end
+  end
+
+  it 'ends the stderr of a command that exits with 126 with the noexec hint' do
+    result = runner.run_command(target, "sh -c 'echo denied 1>&2; exit 126'")
+    expect(result['exit_code']).to eq(126)
+    expect(result['stderr']).to eq("denied\n#{Bolt::Shell::Bash::NOEXEC_HINT}")
+  end
+
   it 'runs a script that takes several upload commands, with its content intact' do
     # The padding takes the script past the 6,000 bytes that fit in 1 upload command
     padding = "# a line that pads the script\n" * 700

@@ -2,10 +2,12 @@
 
 require 'spec_helper'
 require 'bolt_spec/choria'
+require 'bolt_spec/sensitive'
 
 describe Bolt::Transport::Choria do
   include_context 'choria transport'
   include_context 'choria task'
+  include BoltSpec::Sensitive
 
   describe '#generate_tmpdir_path' do
     it 'generates a path under the target tmpdir with a uuid suffix' do
@@ -46,7 +48,7 @@ describe Bolt::Transport::Choria do
   describe '#batch_command' do
     include_context 'choria multi-target'
 
-    it 'executes a command and returns stdout, stderr, exit_code' do
+    it 'executes a command and returns stdout, stderr, merged_output, exit_code' do
       stub_agents([target, target2], %w[rpcutil shell])
       stub_shell_start({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
       stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
@@ -58,7 +60,7 @@ describe Bolt::Transport::Choria do
 
       results = transport.batch_command([target, target2], 'echo hello', {}, [], &callback)
       expect(results.length).to eq(2)
-      results.each { |result| expect(result.value).to eq('stdout' => 'hello', 'stderr' => 'warn', 'exit_code' => 0) }
+      results.each { |result| expect(result.value).to eq('stdout' => 'hello', 'stderr' => 'warn', 'merged_output' => 'hellowarn', 'exit_code' => 0) }
 
       started_targets = events.select { |event| event[:type] == :node_start }.map { |event| event[:target] }
       finished_targets = events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }
@@ -130,12 +132,76 @@ describe Bolt::Transport::Choria do
       expect(result.value['exit_code']).to eq(42)
     end
 
+    it 'ends stderr and merged_output of a POSIX target whose command exits with 126 with the noexec hint of the Bash shell' do
+      stub_agents(target, %w[rpcutil shell])
+      stub_shell_start
+      stub_shell_list
+      stub_shell_status(stdout: 'out', stderr: 'Permission denied', exitcode: 126)
+
+      result = transport.batch_command([target], '/tmp/script.sh').first
+
+      expect(result.value).to include('stderr' => "Permission denied#{Bolt::Shell::Bash::NOEXEC_HINT}",
+                                      'merged_output' => "outPermission denied#{Bolt::Shell::Bash::NOEXEC_HINT}")
+    end
+
+    it 'adds no noexec hint for a Windows target whose command exits with 126 in a batch with a POSIX target' do
+      stub_agents(target, %w[rpcutil shell])
+      stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+      stub_shell_start({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+      stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+      stub_shell_status({ target => { handle: 'h1', stderr: 'Access denied', exitcode: 126 },
+                          target2 => { handle: 'h2', stderr: 'Access denied', exitcode: 126 } })
+
+      results = transport.batch_command([target, target2], 'C:\script.exe')
+
+      expect(results.find { |result| result.target == target2 }.value['stderr']).to eq('Access denied')
+    end
+
     it 'returns error when shell agent is not available' do
       stub_agents(target, %w[rpcutil bolt_tasks])
 
       result = transport.batch_command([target], 'echo hello').first
       expect(result.ok?).to be false
       expect(result.error_hash['msg']).to match(/shell.*agent.*not available/)
+    end
+
+    it 'asks the targets without the shell agent again in the next command' do
+      stub_agents([target, target2], %w[rpcutil])
+      first_results = transport.batch_command([target, target2], 'hostname')
+
+      # target has the shell agent now and target2 does not answer
+      allow(mock_rpc_client).to receive(:agent_inventory)
+        .and_return([make_rpc_result(sender: target, data: { agents: [{ 'agent' => 'shell', 'version' => '1.2.1' }] })])
+      stub_shell_start
+      stub_shell_list
+      stub_shell_status(stdout: 'node1')
+
+      results = transport.batch_command([target, target2], 'hostname')
+
+      expect(first_results.map { |result| result.error_hash['kind'] }).to eq(['bolt/choria-agent-not-available'] * 2)
+      expect(results.find { |result| result.target == target }.value['stdout']).to eq('node1')
+      expect(results.find { |result| result.target == target2 }.error_hash['msg'])
+        .to eq('No response from choria://node2.example.com for rpcutil.agent_inventory')
+    end
+
+    it 'keeps the platform of a Windows target that is asked again for its agents, and does not ask for the platform again' do
+      stub_agents(target, %w[rpcutil], os_family: 'windows')
+      transport.batch_command([target], 'hostname')
+
+      allow(mock_rpc_client).to receive(:agent_inventory)
+        .and_return([make_rpc_result(sender: target, data: { agents: [{ 'agent' => 'shell', 'version' => '1.2.1' }] })])
+      expect(mock_rpc_client).not_to receive(:get_fact)
+      started = nil
+      allow(mock_rpc_client).to receive(:start) do |args|
+        started = args[:command]
+        [make_shell_start_result(target)]
+      end
+      stub_shell_list
+      stub_shell_status(stdout: 'node1')
+
+      transport.batch_command([target], 'hostname')
+
+      expect(started).to start_with('powershell.exe -NoProfile -NonInteractive -EncodedCommand ')
     end
 
     it 'fires error for targets without shell agent' do
@@ -253,6 +319,53 @@ describe Bolt::Transport::Choria do
       end
     end
 
+    describe 'the length limit of the start action' do
+      it 'fails a POSIX target whose command is 1 character too long with both lengths and starts nothing' do
+        stub_agents(target, %w[rpcutil shell])
+        expect(mock_rpc_client).not_to receive(:start)
+
+        result = transport.batch_command([target], 'x' * 10_241).first
+
+        expect(result.error_hash).to include(
+          'kind' => 'bolt/choria-command-too-long',
+          'msg' => 'The command is 10241 characters long as the shell agent receives it, and the shell agent accepts 10240. ' \
+                   'Run it as a script instead.'
+        )
+      end
+
+      it 'starts a command of exactly the length that the start action accepts' do
+        stub_agents(target, %w[rpcutil shell])
+        command = 'x' * 10_240
+        starts = record_shell_starts('node1.example.com' => 'h1')
+        stub_shell_list({ target => { handle: 'h1' } })
+        stub_shell_status({ target => { handle: 'h1', stdout: 'ok' } })
+
+        result = transport.batch_command([target], command).first
+
+        expect(result.value['stdout']).to eq('ok')
+        expect(starts).to eq([[command, ['node1.example.com']]])
+      end
+
+      it 'fails a Windows target by the length of its encoded command and starts the command on a POSIX target' do
+        stub_agents(target, %w[rpcutil shell])
+        stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+        command = 'x' * 4_000
+        starts = record_shell_starts('node1.example.com' => 'h1')
+        stub_shell_list({ target => { handle: 'h1' } })
+        stub_shell_status({ target => { handle: 'h1', stdout: 'posix' } })
+
+        results = transport.batch_command([target2, target], command)
+
+        expect(results.find { |result| result.target == target2 }.error_hash).to include(
+          'kind' => 'bolt/choria-command-too-long',
+          'msg' => "The command is #{transport.powershell_cmd(command).length} characters long as the shell agent receives it, " \
+                   'encoded for powershell.exe, and the shell agent accepts 10240. Run it as a script instead.'
+        )
+        expect(results.find { |result| result.target == target }.value['stdout']).to eq('posix')
+        expect(starts).to eq([[command, ['node1.example.com']]])
+      end
+    end
+
     describe 'env_vars' do
       before(:each) do
         stub_agents(target, %w[rpcutil shell])
@@ -347,7 +460,7 @@ describe Bolt::Transport::Choria do
     end
 
     describe 'run_as' do
-      let(:command_output) { { 'stdout' => 'ok', 'stderr' => '', 'exit_code' => 0 } }
+      let(:command_output) { { 'stdout' => 'ok', 'stderr' => '', 'merged_output' => 'ok', 'exit_code' => 0 } }
 
       before(:each) do
         stub_agents([target, target2], %w[rpcutil shell])
@@ -553,7 +666,7 @@ describe Bolt::Transport::Choria do
 
       results = transport.batch_script([target, target2], script_path, [], {}, [], &callback)
       expect(results.length).to eq(2)
-      results.each { |result| expect(result.value).to eq('stdout' => 'hello', 'stderr' => '', 'exit_code' => 0) }
+      results.each { |result| expect(result.value).to eq('stdout' => 'hello', 'stderr' => '', 'merged_output' => 'hello', 'exit_code' => 0) }
 
       starts = events.select { |event| event[:type] == :node_start }
       finishes = events.select { |event| event[:type] == :node_result }
@@ -587,17 +700,17 @@ describe Bolt::Transport::Choria do
       expect(events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }).to contain_exactly(target, target2)
     end
 
-    it 'runs the script when the tmpdir option is nil' do
-      stub_agents(target, %w[rpcutil shell])
-      inventory.set_config(target, %w[choria tmpdir], nil)
-      stub_shell_run
-      stub_shell_start
-      stub_shell_list
-      stub_shell_status(stdout: 'hello')
+    it 'gives every target an error result and sends the shell agent nothing when the tmpdir option is nil' do
+      stub_agents([target, target2], %w[rpcutil shell])
+      [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria tmpdir], nil) }
+      expect(mock_rpc_client).not_to receive(:run)
+      expect(mock_rpc_client).not_to receive(:start)
 
-      result = transport.batch_script([target], script_path, [], {}, []).first
+      results = transport.batch_script([target, target2], script_path, [], {}, [])
 
-      expect(result.value).to include('stdout' => 'hello', 'exit_code' => 0)
+      expect(results.map(&:target)).to contain_exactly(target, target2)
+      expect(results.map(&:error_hash))
+        .to all(include('kind' => 'bolt/validation-error', 'msg' => "Choria tmpdir must be an absolute path, got ''"))
     end
 
     it 'keeps the result of a target without the agent and gives the error to the other when the tmpdir is not an absolute path' do
@@ -821,6 +934,39 @@ describe Bolt::Transport::Choria do
         expect(results.to_h { |result| [result.target, result.error_hash['kind']] })
           .to eq(target => 'puppetlabs.tasks/task_file_error', target2 => 'bolt/choria-no-response')
       end
+
+      it 'removes a generated tmpdir also from a target that did not answer the mkdir' do
+        runs = []
+        allow(mock_rpc_client).to receive(:run) do |args|
+          identities = mock_rpc_client.options[:filter]['identity'].dup
+          runs << [args[:command], identities]
+          answering = args[:command].start_with?('mkdir') ? identities - ['node2.example.com'] : identities
+          answering.map { |identity| make_shell_run_result(identity) }
+        end
+        stub_shell_start({ target => { handle: 'h1' } })
+        stub_shell_list({ target => { handle: 'h1' } })
+        stub_shell_status({ target => { handle: 'h1', stdout: 'hello' } })
+
+        results = transport.batch_script([target, target2], script_path, [], {})
+
+        expect(results.find { |result| result.target == target2 }.error_hash)
+          .to include('kind' => 'bolt/choria-no-response',
+                      'msg' => 'No response from choria://node2.example.com for make tmpdir /tmp/bolt-choria-test-uuid')
+        expect(runs.last).to eq(['rm -rf -- /tmp/bolt-choria-test-uuid', %w[node1.example.com node2.example.com]])
+      end
+
+      it 'removes the tmpdir when the upload of the script is interrupted' do
+        commands = []
+        allow(mock_rpc_client).to receive(:run) do |args|
+          commands << args[:command]
+          raise Interrupt if args[:command].include?('base64 -d')
+
+          [make_shell_run_result(target)]
+        end
+
+        expect { transport.batch_script([target], script_path, [], {}) }.to raise_error(Interrupt)
+        expect(commands.last).to eq('rm -rf -- /tmp/bolt-choria-test-uuid')
+      end
     end
 
     context 'on a Windows target' do
@@ -850,7 +996,7 @@ describe Bolt::Transport::Choria do
                                    transport.make_tmpdir_command(target, 'C:\Windows\Temp\bolt-choria-test-uuid'),
                                    a_string_starting_with("[IO.File]::WriteAllBytes('C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.sh', "),
                                    a_string_starting_with("[IO.File]::WriteAllBytes('C:\\Windows\\Temp\\bolt-choria-test-uuid\\bolt_run.ps1', "),
-                                   "Remove-Item -Recurse -Force -Path 'C:\\Windows\\Temp\\bolt-choria-test-uuid'"
+                                   "Remove-Item -LiteralPath 'C:\\Windows\\Temp\\bolt-choria-test-uuid' -Recurse -Force"
                                  ])
         expect(uploaded_files(run_commands)['C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'])
           .to eq("& 'C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.sh' 'x y'\nif (-not $?) { exit 1 }")
@@ -913,6 +1059,52 @@ describe Bolt::Transport::Choria do
                             %w[node2.example.com] => ['C:\Windows\Temp\bolt-choria-test-uuid\test_script.sh',
                                                       'C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'])
       expect(results.map(&:value)).to all(include('stdout' => 'hello'))
+    end
+
+    context 'with a PowerShell script and pwsh_params' do
+      let(:script_path) { '/tmp/test_script.ps1' }
+
+      it 'passes the hash as named parameters on a Windows target and runs the script without them on a POSIX target' do
+        stub_agents(target, %w[rpcutil shell])
+        stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+        run_commands = []
+        allow(mock_rpc_client).to receive(:run) do |args|
+          run_commands << args[:command]
+          mock_rpc_client.options[:filter]['identity'].map { |identity| make_shell_run_result(identity) }
+        end
+        stub_shell_start({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+        stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+        stub_shell_status({ target => { handle: 'h1', stdout: 'hello' }, target2 => { handle: 'h2', stdout: 'hello' } })
+        options = { pwsh_params: { 'Name' => 'value', 'Password' => make_sensitive('s3cret') }, env_vars: { 'MY_VAR' => 'v' } }
+
+        transport.batch_script([target, target2], script_path, [], options, [])
+
+        files = uploaded_files(run_commands)
+        windows_run_file = files['C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1']
+        expect(windows_run_file).to start_with("$env:MY_VAR = 'v'; function ConvertFrom-PSCustomObject")
+        expect(windows_run_file).to include('& "C:\Windows\Temp\bolt-choria-test-uuid\test_script.ps1" @taskArgs')
+        expect(JSON.parse(Base64.decode64(windows_run_file[/FromBase64String\('([^']*)'\)/, 1])))
+          .to eq('Name' => 'value', 'Password' => 's3cret')
+        expect(files['/tmp/bolt-choria-test-uuid/bolt_run.sh'])
+          .to eq("rm -f -- \"$0\"\nexec /usr/bin/env MY_VAR=v /tmp/bolt-choria-test-uuid/test_script.ps1\n")
+      end
+    end
+
+    it 'runs a script that is not a .ps1 with its ordinary command and without pwsh_params on a Windows target' do
+      stub_agents(target, %w[rpcutil shell], os_family: 'windows')
+      run_commands = []
+      allow(mock_rpc_client).to receive(:run) do |args|
+        run_commands << args[:command]
+        [make_shell_run_result(target)]
+      end
+      stub_shell_start({ target => { handle: 'h1' } })
+      stub_shell_list({ target => { handle: 'h1' } })
+      stub_shell_status({ target => { handle: 'h1', stdout: 'hello' } })
+
+      transport.batch_script([target], script_path, [], { pwsh_params: { 'Name' => 'value' } }, [])
+
+      expect(uploaded_files(run_commands)['C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'])
+        .to eq("& 'C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.sh'\nif (-not $?) { exit 1 }")
     end
 
     it 'uploads the run file of every platform of a batch before it starts the script on any' do
@@ -1025,7 +1217,7 @@ describe Bolt::Transport::Choria do
       end
 
       expect { transport.batch_task([target], task, {}) }.to raise_error(Interrupt)
-      expect(commands.last).to eq('rm -rf /tmp/bolt-choria-test-uuid')
+      expect(commands.last).to eq('rm -rf -- /tmp/bolt-choria-test-uuid')
     end
 
     it 'removes the tmpdir when building the task command raises after the uploads' do
@@ -1039,7 +1231,7 @@ describe Bolt::Transport::Choria do
 
       expect(result.error_hash).to include('kind' => 'bolt/invalid-env-var-name',
                                            'msg' => /Unsafe environment variable name 'PT_a;b' in task argument/)
-      expect(commands.last).to eq('rm -rf /tmp/bolt-choria-test-uuid')
+      expect(commands.last).to eq('rm -rf -- /tmp/bolt-choria-test-uuid')
     end
 
     it 'creates, uses and removes the tmpdir it generated' do
@@ -1062,7 +1254,7 @@ describe Bolt::Transport::Choria do
                                   a_string_matching(%r{\| base64 -d > /tmp/bolt-choria-uuid-1/mytask\.sh\z}),
                                   'chmod u+x /tmp/bolt-choria-uuid-1/mytask.sh',
                                   a_string_matching(%r{\| base64 -d > /tmp/bolt-choria-uuid-1/bolt_run\.sh\z}),
-                                  'rm -rf /tmp/bolt-choria-uuid-1'
+                                  'rm -rf -- /tmp/bolt-choria-uuid-1'
                                 ])
       expect(start_command).to eq('sh /tmp/bolt-choria-uuid-1/bolt_run.sh')
       expect(uploaded_files(commands)['/tmp/bolt-choria-uuid-1/bolt_run.sh']).to include('/tmp/bolt-choria-uuid-1/mytask.sh')
@@ -1121,6 +1313,25 @@ describe Bolt::Transport::Choria do
       expect(started).to eq(['node1.example.com'])
     end
 
+    it 'removes a generated tmpdir also from a target that did not answer the mkdir' do
+      stub_agents([target, target2], %w[rpcutil shell])
+      inventory.set_config(target2, %w[choria task-agent], 'shell')
+      runs = []
+      allow(mock_rpc_client).to receive(:run) do |args|
+        identities = mock_rpc_client.options[:filter]['identity'].dup
+        runs << [args[:command], identities]
+        answering = args[:command].start_with?('mkdir') ? identities - ['node2.example.com'] : identities
+        answering.map { |identity| make_shell_run_result(identity) }
+      end
+
+      results = transport.batch_task([target, target2], task, {})
+
+      expect(results.find { |result| result.target == target2 }.error_hash)
+        .to include('kind' => 'bolt/choria-no-response',
+                    'msg' => 'No response from choria://node2.example.com for make tmpdir /tmp/bolt-choria-test-uuid')
+      expect(runs.last).to eq(['rm -rf -- /tmp/bolt-choria-test-uuid', %w[node1.example.com node2.example.com]])
+    end
+
     it 'stages the task and starts it once for targets with different arguments, each with its own run file' do
       stub_agents([target, target2], %w[rpcutil shell])
       inventory.set_config(target2, %w[choria task-agent], 'shell')
@@ -1148,7 +1359,7 @@ describe Bolt::Transport::Choria do
                               ['chmod u+x /tmp/bolt-choria-test-uuid/mytask.sh', both],
                               [a_string_ending_with('| base64 -d > /tmp/bolt-choria-test-uuid/bolt_run.sh'), ['node1.example.com']],
                               [a_string_ending_with('| base64 -d > /tmp/bolt-choria-test-uuid/bolt_run.sh'), ['node2.example.com']],
-                              ['rm -rf /tmp/bolt-choria-test-uuid', both]
+                              ['rm -rf -- /tmp/bolt-choria-test-uuid', both]
                             ])
       run_files = runs[3..4].map { |command, _identities| uploaded_files([command])['/tmp/bolt-choria-test-uuid/bolt_run.sh'] }
       expect(run_files).to match([include('PT_param=value1'), include('PT_param=value2')])
@@ -1185,9 +1396,9 @@ describe Bolt::Transport::Choria do
       results = transport.batch_task([target2, target], stdin_and_env_task, { 'a;b' => 'value' })
 
       expect(results.map { |result| result.error_hash['kind'] }).to eq(['bolt/invalid-env-var-name'] * 2)
-      expect(runs.last(2)).to contain_exactly(["Remove-Item -Recurse -Force -Path 'C:\\Windows\\Temp\\bolt-choria-test-uuid'",
+      expect(runs.last(2)).to contain_exactly(["Remove-Item -LiteralPath 'C:\\Windows\\Temp\\bolt-choria-test-uuid' -Recurse -Force",
                                                ['node2.example.com']],
-                                              ['rm -rf /tmp/bolt-choria-test-uuid', ['node1.example.com']])
+                                              ['rm -rf -- /tmp/bolt-choria-test-uuid', ['node1.example.com']])
     end
 
     it 'stages a run file of its own platform on each platform of an implementation that both select' do
@@ -1596,7 +1807,7 @@ describe Bolt::Transport::Choria do
 
         transport.cleanup_tmpdir([target], 'C:\Windows\Temp\bolt-choria-test-uuid')
 
-        expect(scripts).to eq(["Remove-Item -Recurse -Force -Path 'C:\\Windows\\Temp\\bolt-choria-test-uuid'"])
+        expect(scripts).to eq(["Remove-Item -LiteralPath 'C:\\Windows\\Temp\\bolt-choria-test-uuid' -Recurse -Force"])
       end
 
       it 'refuses to delete a backslash path whose last part does not start with bolt-choria-' do
@@ -1884,7 +2095,7 @@ describe Bolt::Transport::Choria do
 
       expect(results.map { |result| result.value['stdout'] }).to eq(%w[ok ok])
       expect(removals).to eq([[%w[node1.example.com node2.example.com],
-                               "rm -rf /var/run/mcollective-shell/#{handle} /var/run/mcollective-shell/#{handle2}"]])
+                               "rm -rf -- /var/run/mcollective-shell/#{handle} /var/run/mcollective-shell/#{handle2}"]])
     end
 
     it 'keeps the directory of a job that timed out' do
@@ -1899,7 +2110,7 @@ describe Bolt::Transport::Choria do
       results = transport.batch_command([target, target2], 'hostname', {})
 
       expect(results.find { |result| result.target == target2 }.error_hash['kind']).to eq('bolt/choria-command-timeout')
-      expect(removals).to eq([[%w[node1.example.com], "rm -rf /var/run/mcollective-shell/#{handle}"]])
+      expect(removals).to eq([[%w[node1.example.com], "rm -rf -- /var/run/mcollective-shell/#{handle}"]])
     end
 
     it 'keeps the directory on a target that stopped answering' do
@@ -1910,7 +2121,7 @@ describe Bolt::Transport::Choria do
       results = transport.batch_command([target, target2], 'hostname', {})
 
       expect(results.find { |result| result.target == target2 }.error_hash['kind']).to eq('bolt/choria-no-response')
-      expect(removals).to eq([[%w[node1.example.com], "rm -rf /var/run/mcollective-shell/#{handle}"]])
+      expect(removals).to eq([[%w[node1.example.com], "rm -rf -- /var/run/mcollective-shell/#{handle}"]])
     end
 
     it 'keeps the results and warns when the removal fails' do
@@ -1939,7 +2150,7 @@ describe Bolt::Transport::Choria do
 
       expect(removals.to_h.keys).to contain_exactly(%w[node1.example.com], %w[node2.example.com])
       expect(removals.to_h[%w[node1.example.com]]).to start_with('powershell.exe ')
-      expect(removals.to_h[%w[node2.example.com]]).to eq("rm -rf /var/run/mcollective-shell/#{handle2}")
+      expect(removals.to_h[%w[node2.example.com]]).to eq("rm -rf -- /var/run/mcollective-shell/#{handle2}")
     end
 
     it 'removes the directories in groups of SHELL_JOB_DIR_BATCH_SIZE' do
@@ -1949,8 +2160,8 @@ describe Bolt::Transport::Choria do
 
       transport.batch_command([target, target2], 'hostname', {})
 
-      expect(removals).to eq([[%w[node1.example.com], "rm -rf /var/run/mcollective-shell/#{handle}"],
-                              [%w[node2.example.com], "rm -rf /var/run/mcollective-shell/#{handle2}"]])
+      expect(removals).to eq([[%w[node1.example.com], "rm -rf -- /var/run/mcollective-shell/#{handle}"],
+                              [%w[node2.example.com], "rm -rf -- /var/run/mcollective-shell/#{handle2}"]])
     end
 
     it 'removes the directories under the agent path on Windows targets' do
@@ -1971,7 +2182,7 @@ describe Bolt::Transport::Choria do
 
       transport.batch_command([target, target2], 'hostname', {})
 
-      expect(removals).to eq([[%w[node2.example.com], "rm -rf /var/run/mcollective-shell/#{handle2}"]])
+      expect(removals).to eq([[%w[node2.example.com], "rm -rf -- /var/run/mcollective-shell/#{handle2}"]])
     end
 
     it 'leaves out a handle with more text after the UUID' do
@@ -1980,7 +2191,7 @@ describe Bolt::Transport::Choria do
 
       transport.batch_command([target, target2], 'hostname', {})
 
-      expect(removals).to eq([[%w[node2.example.com], "rm -rf /var/run/mcollective-shell/#{handle2}"]])
+      expect(removals).to eq([[%w[node2.example.com], "rm -rf -- /var/run/mcollective-shell/#{handle2}"]])
     end
 
     it 'keeps the directory of a target whose cleanup option is off' do
@@ -1990,7 +2201,7 @@ describe Bolt::Transport::Choria do
 
       transport.batch_command([target, target2], 'hostname', {})
 
-      expect(removals).to eq([[%w[node2.example.com], "rm -rf /var/run/mcollective-shell/#{handle2}"]])
+      expect(removals).to eq([[%w[node2.example.com], "rm -rf -- /var/run/mcollective-shell/#{handle2}"]])
     end
 
     it 'keeps the directories when cleanup is false' do
