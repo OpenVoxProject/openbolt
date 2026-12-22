@@ -15,6 +15,7 @@ module Bolt
           collective
           command-timeout
           config-file
+          extensions
           file-transfer-timeout
           host
           interpreters

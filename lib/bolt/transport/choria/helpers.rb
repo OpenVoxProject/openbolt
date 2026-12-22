@@ -77,7 +77,7 @@ module Bolt
       #
       # @param target [Bolt::Target] The target this result belongs to
       # @param data [Hash] Output hash with keys :stdout, :stderr, :exitcode, and
-      #   optionally :error and :error_kind for failures
+      #   optionally :error, :error_kind, and :issue_code for failures
       # @param action [String] One of 'task', 'command', or 'script'
       # @param name [String] Task/command/script name for result metadata
       # @param position [Array] Positional info for result tracking
@@ -85,7 +85,7 @@ module Bolt
       def build_result(target, data, action:, name:, position:)
         if data[:error]
           Bolt::Result.from_exception(
-            target, Bolt::Error.new(data[:error], data[:error_kind]),
+            target, Bolt::Error.new(data[:error], data[:error_kind], nil, data[:issue_code]),
             action: action, position: position
           )
         elsif action == 'task'
@@ -161,9 +161,9 @@ module Bolt
 
       # Build an error output hash. When actual output is available (e.g.
       # a command ran but failed), pass it through so the user sees it.
-      def error_output(message, kind, stdout: nil, stderr: nil, exitcode: 1)
+      def error_output(message, kind, stdout: nil, stderr: nil, exitcode: 1, issue_code: nil)
         output(stdout: stdout, stderr: stderr, exitcode: exitcode)
-          .merge(error: message, error_kind: kind)
+          .merge(error: message, error_kind: kind, issue_code: issue_code)
       end
 
       # Return the exit code an agent reported, defaulting to 1 with a

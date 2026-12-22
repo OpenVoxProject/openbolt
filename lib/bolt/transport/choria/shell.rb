@@ -130,14 +130,19 @@ module Bolt
           # Every platform's paths and command are built before the first shell
           # agent call, so a rejected env var name fails before the script
           # reaches the nodes
-          jobs = shell_targets.group_by { |target| windows_target?(target) }.values.map do |platform_targets|
+          jobs = shell_targets.group_by { |target| windows_target?(target) }.values.filter_map do |platform_targets|
             first_target = platform_targets.first
+            Bolt::Shell::Powershell.validate_extensions(first_target, File.extname(script)) if windows_target?(first_target)
             tmpdir = generate_tmpdir_path(first_target)
             remote_path = join_path(first_target, tmpdir, File.basename(script))
             command = build_script_command(first_target, remote_path, arguments, interpreter, options[:env_vars], pwsh_params)
             { targets: platform_targets, command: command, tmpdir: tmpdir,
               executable_content: script_content, executable_path: remote_path,
               run_as: run_as_user(first_target, options[:run_as]) }
+          rescue Bolt::Node::FileError => e
+            error = error_output(e.message, e.kind, issue_code: e.issue_code)
+            results += emit_results(platform_targets.to_h { |target| [target, error] }, **result_opts, &recorder)
+            nil
           end
 
           results + run_shell_jobs(jobs, timeout, result_opts, &recorder)

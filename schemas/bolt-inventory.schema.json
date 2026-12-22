@@ -160,6 +160,28 @@
                         }
                       ]
                     },
+                    "extensions": {
+                      "description": "A list of file extensions that are accepted for scripts or tasks on Windows. Scripts with these file extensions rely on the target's file type association to run. For example, if Python is installed on the system, a `.py` script runs with `python.exe`. The extensions `.ps1`, `.rb`, and `.pp` are always allowed and run via hard-coded executables.",
+                      "oneOf": [
+                        {
+                          "type": "array",
+                          "uniqueItems": true,
+                          "items": {
+                            "oneOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "$ref": "#/definitions/_plugin"
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "$ref": "#/definitions/_plugin"
+                        }
+                      ]
+                    },
                     "file-transfer-timeout": {
                       "description": "How long to wait in seconds for targets to respond to a file transfer request, or when sending the files or fetching the output of an apply block. Default is 300, and the wait is never shorter than the agent's DDL timeout of 120 seconds.",
                       "oneOf": [

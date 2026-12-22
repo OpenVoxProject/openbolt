@@ -349,6 +349,7 @@ describe 'Bolt::Transport::Choria command builders' do
       before(:each) do
         allow(shell).to receive(:make_tmpdir).and_return(tmpdir)
         inventory.set_config(target, %w[choria interpreters], { '.py' => ['python.exe', '-m', 'my module'], '.ps1' => 'pwsh.exe' })
+        inventory.set_config(target, %w[choria extensions], ['bat'])
       end
 
       # The text of the shell's run, which it sends between its version check and the removal of the tmpdir. The
@@ -370,6 +371,7 @@ describe 'Bolt::Transport::Choria command builders' do
         'a .rb script with arguments' => ['my script.rb', ['plain', 'with space', "it's"], {}],
         'a .rb script with pwsh_params, which only prepare the PATH for it' => ['script.rb', [], { pwsh_params: { 'Name' => 'v' } }],
         'a .pp script' => ['script.pp', [], {}],
+        'a script whose extension is in the extensions option' => ['script.bat', ['plain'], {}],
         'a script with its interpreter' => ['my script.py', ['plain', 'with space'], { script_interpreter: true }]
       }.each do |description, (script, arguments, options)|
         it "is what #build_script_command builds for #{description}" do

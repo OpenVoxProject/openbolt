@@ -721,42 +721,6 @@ describe Bolt::Transport::Choria do
       expect(runs.last).to eq(['rm -rf -- /tmp/bolt-choria-test-uuid', ['node1.example.com']])
     end
 
-    it 'fails a POSIX target where the tmpdir for the user cannot be made, and runs the script on the Windows target of the batch' do
-      stub_agents(target, %w[rpcutil shell])
-      stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
-      stub_shell_run({ target => { stderr: 'no space', exitcode: 1 }, target2 => {} })
-      stub_shell_start({ target2 => { handle: 'h2' } })
-      stub_shell_list({ target2 => { handle: 'h2' } })
-      stub_shell_status({ target2 => { handle: 'h2', stdout: 'hello' } })
-
-      results = transport.batch_script([target, target2], script_path, [], { run_as: 'deploy' }, [])
-
-      expect(results.find { |result| result.target == target }.error_hash['msg'])
-        .to eq('Could not make tmpdir /tmp/bolt-choria-test-uuid: no space')
-      expect(results.find { |result| result.target == target2 }.value).to include('stdout' => 'hello')
-    end
-
-    it 'gives the user the tmpdir and starts the script through sudo only on the POSIX target of a batch that has its Windows target first' do
-      stub_agents(target, %w[rpcutil shell])
-      stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
-      runs = record_shell_runs
-      starts = record_shell_starts('node1.example.com' => 'h1', 'node2.example.com' => 'h2')
-      stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
-      stub_shell_status({ target => { handle: 'h1', stdout: 'hello' }, target2 => { handle: 'h2', stdout: 'hello' } })
-
-      transport.batch_script([target2, target], script_path, [], { run_as: 'deploy' }, [])
-
-      windows_scripts = runs.filter_map do |command, identities|
-        Base64.decode64(command.split.last).force_encoding('UTF-16LE').encode('UTF-8') if identities == ['node2.example.com']
-      end
-      expect(runs).to include(['chown -R -- deploy /tmp/bolt-choria-test-uuid', ['node1.example.com']])
-      expect(windows_scripts.grep(/chown/)).to be_empty
-      expect(starts).to contain_exactly(
-        ["#{sudo} sh /tmp/bolt-choria-test-uuid/bolt_run.sh", ['node1.example.com']],
-        [transport.powershell_cmd(transport.run_file_command(target2, 'C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1')), ['node2.example.com']]
-      )
-    end
-
     it 'gives every target an error result and sends the shell agent nothing when the tmpdir is not an absolute path' do
       stub_agents([target, target2], %w[rpcutil shell])
       inventory.set_config(target, %w[choria tmpdir], 'reltmp')
@@ -1089,21 +1053,106 @@ describe Bolt::Transport::Choria do
       end
     end
 
-    it 'stages the script into a path of its own platform on each platform of a batch' do
-      stub_agents(target, %w[rpcutil shell])
-      stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
-      runs = record_shell_runs
-      stub_shell_start({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
-      stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
-      stub_shell_status({ target => { handle: 'h1', stdout: 'hello' }, target2 => { handle: 'h2', stdout: 'hello' } })
+    context 'on a POSIX and a Windows target' do
+      let(:script_path) { '/tmp/test_script.rb' }
 
-      results = transport.batch_script([target2, target], script_path, [], {}, [])
+      before(:each) do
+        stub_agents(target, %w[rpcutil shell])
+        stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
+        stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+        stub_shell_status({ target => { handle: 'h1', stdout: 'hello' }, target2 => { handle: 'h2', stdout: 'hello' } })
+      end
 
-      uploads = runs.group_by(&:last).transform_values { |commands| uploaded_files(commands.map(&:first)).keys }
-      expect(uploads).to eq(%w[node1.example.com] => %w[/tmp/bolt-choria-test-uuid/test_script.sh /tmp/bolt-choria-test-uuid/bolt_run.sh],
-                            %w[node2.example.com] => ['C:\Windows\Temp\bolt-choria-test-uuid\test_script.sh',
-                                                      'C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'])
-      expect(results.map(&:value)).to all(include('stdout' => 'hello'))
+      it 'stages the script into a path of its own platform on each platform' do
+        runs = record_shell_runs
+        stub_shell_start({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
+
+        results = transport.batch_script([target2, target], script_path, [], {}, [])
+
+        uploads = runs.group_by(&:last).transform_values { |commands| uploaded_files(commands.map(&:first)).keys }
+        expect(uploads).to eq(%w[node1.example.com] => %w[/tmp/bolt-choria-test-uuid/test_script.rb /tmp/bolt-choria-test-uuid/bolt_run.sh],
+                              %w[node2.example.com] => ['C:\Windows\Temp\bolt-choria-test-uuid\test_script.rb',
+                                                        'C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'])
+        expect(results.map(&:value)).to all(include('stdout' => 'hello'))
+      end
+
+      it 'gives the user the tmpdir and starts the script through sudo only on the POSIX target of a batch that has its Windows target first' do
+        runs = record_shell_runs
+        starts = record_shell_starts('node1.example.com' => 'h1', 'node2.example.com' => 'h2')
+
+        transport.batch_script([target2, target], script_path, [], { run_as: 'deploy' }, [])
+
+        windows_scripts = runs.filter_map do |command, identities|
+          Base64.decode64(command.split.last).force_encoding('UTF-16LE').encode('UTF-8') if identities == ['node2.example.com']
+        end
+        expect(runs).to include(['chown -R -- deploy /tmp/bolt-choria-test-uuid', ['node1.example.com']])
+        expect(windows_scripts.grep(/chown/)).to be_empty
+        expect(starts).to contain_exactly(
+          ["#{sudo} sh /tmp/bolt-choria-test-uuid/bolt_run.sh", ['node1.example.com']],
+          [transport.powershell_cmd(transport.run_file_command(target2, 'C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1')),
+           ['node2.example.com']]
+        )
+      end
+
+      it 'fails a POSIX target where the tmpdir for the user cannot be made, and runs the script on the Windows target of the batch' do
+        stub_shell_run({ target => { stderr: 'no space', exitcode: 1 }, target2 => {} })
+        stub_shell_start({ target2 => { handle: 'h2' } })
+
+        results = transport.batch_script([target, target2], script_path, [], { run_as: 'deploy' }, [])
+
+        expect(results.find { |result| result.target == target }.error_hash['msg'])
+          .to eq('Could not make tmpdir /tmp/bolt-choria-test-uuid: no space')
+        expect(results.find { |result| result.target == target2 }.value).to include('stdout' => 'hello')
+      end
+
+      it 'uploads the run file of every platform before it starts the script on any' do
+        handles = { 'node1.example.com' => 'h1', 'node2.example.com' => 'h2' }
+        calls = []
+        allow(mock_rpc_client).to receive(:run) do |args|
+          calls << [:run, args[:command]]
+          mock_rpc_client.options[:filter]['identity'].map { |identity| make_shell_run_result(identity) }
+        end
+        allow(mock_rpc_client).to receive(:start) do
+          calls << [:start]
+          mock_rpc_client.options[:filter]['identity'].map { |identity| make_shell_start_result(identity, handle: handles[identity]) }
+        end
+
+        transport.batch_script([target2, target], script_path, [], {}, [])
+
+        before_first_start = calls.take_while { |call| call.first == :run }.map(&:last)
+        expect(uploaded_files(before_first_start).keys)
+          .to include('/tmp/bolt-choria-test-uuid/bolt_run.sh', 'C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1')
+      end
+
+      context 'with a script whose extension Windows targets do not accept by default' do
+        let(:script_path) { '/tmp/test_script.py' }
+        let!(:runs) { record_shell_runs }
+
+        before(:each) { record_shell_starts('node1.example.com' => 'h1', 'node2.example.com' => 'h2') }
+
+        it 'gives the Windows target the refusal of the PowerShell shell, sends it nothing, and runs the script on the POSIX target' do
+          events = []
+
+          results = transport.batch_script([target2, target], script_path, [], {}, ['plan.pp', 7]) { |event| events << event }
+
+          expect(results.find { |result| result.target == target2 }.error_hash).to eq(
+            'kind' => 'puppetlabs.tasks/task_file_error', 'issue_code' => 'FILETYPE_ERROR', 'details' => { 'file' => 'plan.pp', 'line' => 7 },
+            'msg' => "File extension .py is not enabled, to run it please add to 'choria: extensions'"
+          )
+          expect(results.find { |result| result.target == target }.value).to include('stdout' => 'hello')
+          expect(runs.map(&:last).uniq).to eq([['node1.example.com']])
+          expect(events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }).to contain_exactly(target, target2)
+        end
+
+        it 'runs the script on both targets when the extensions option contains its extension' do
+          [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria extensions], ['py']) }
+
+          results = transport.batch_script([target2, target], script_path, [], {}, [])
+
+          expect(results.map(&:value)).to all(include('stdout' => 'hello'))
+          expect(runs.map(&:last).uniq).to contain_exactly(['node1.example.com'], ['node2.example.com'])
+        end
+      end
     end
 
     context 'with a PowerShell script and pwsh_params' do
@@ -1133,29 +1182,6 @@ describe Bolt::Transport::Choria do
         expect(files['/tmp/bolt-choria-test-uuid/bolt_run.sh'])
           .to eq("rm -f -- \"$0\"\nexec /usr/bin/env MY_VAR=v /tmp/bolt-choria-test-uuid/test_script.ps1\n")
       end
-    end
-
-    it 'uploads the run file of every platform of a batch before it starts the script on any' do
-      stub_agents(target, %w[rpcutil shell])
-      stub_agents(target2, %w[rpcutil shell], os_family: 'windows')
-      handles = { 'node1.example.com' => 'h1', 'node2.example.com' => 'h2' }
-      calls = []
-      allow(mock_rpc_client).to receive(:run) do |args|
-        calls << [:run, args[:command]]
-        mock_rpc_client.options[:filter]['identity'].map { |identity| make_shell_run_result(identity) }
-      end
-      allow(mock_rpc_client).to receive(:start) do
-        calls << [:start]
-        mock_rpc_client.options[:filter]['identity'].map { |identity| make_shell_start_result(identity, handle: handles[identity]) }
-      end
-      stub_shell_list({ target => { handle: 'h1' }, target2 => { handle: 'h2' } })
-      stub_shell_status({ target => { handle: 'h1', stdout: 'hello' }, target2 => { handle: 'h2', stdout: 'hello' } })
-
-      transport.batch_script([target2, target], script_path, [], {}, [])
-
-      before_first_start = calls.take_while { |call| call.first == :run }.map(&:last)
-      expect(uploaded_files(before_first_start).keys)
-        .to include('/tmp/bolt-choria-test-uuid/bolt_run.sh', 'C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1')
     end
   end
 
@@ -1201,6 +1227,15 @@ describe Bolt::Transport::Choria do
 
       expect { transport.run_script(target, script_path, []) }
         .to raise_error(Bolt::Node::FileError, "Could not make file '/tmp/bolt-choria-test-uuid/test_script.sh' executable: read-only file system")
+    end
+
+    it 'raises the refusal of the PowerShell shell, with its issue code, for a script whose extension a Windows target does not accept' do
+      stub_agents(target, %w[rpcutil shell], os_family: 'windows')
+
+      expect { transport.run_script(target, script_path, []) }.to raise_error(Bolt::Node::FileError) { |error|
+        expect(error.message).to eq("File extension .sh is not enabled, to run it please add to 'choria: extensions'")
+        expect(error.issue_code).to eq('FILETYPE_ERROR')
+      }
     end
   end
 

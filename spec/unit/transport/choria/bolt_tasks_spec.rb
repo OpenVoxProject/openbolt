@@ -14,12 +14,14 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
   # Ends each error and warning about what the bolt_tasks route cannot do
   let(:hint) { 'Set task-agent to shell, or pass --choria-task-agent shell, to run the task through the shell agent.' }
 
-  # A Linux target and a Windows target, which run the 2 implementations of cross_platform_task
+  # A Linux target and a Windows target, which run the 2 implementations of cross_platform_task, and both the 1 file of ruby_task
   shared_context 'a Linux and a Windows target for cross_platform_task' do
+    let(:ruby_task) { Bolt::Task.new(task_name, { 'input_method' => 'both' }, [{ 'name' => 'mytask.rb', 'path' => '/path/to/mytask.rb' }]) }
+
     before(:each) do
       stub_agents(target, %w[rpcutil bolt_tasks])
       stub_agents(target2, %w[rpcutil bolt_tasks], os_family: 'windows')
-      %w[/path/to/crosstask.sh /path/to/crosstask.ps1].each do |path|
+      %w[/path/to/crosstask.sh /path/to/crosstask.ps1 /path/to/mytask.rb].each do |path|
         allow(Digest::SHA256).to receive(:file).with(path).and_return(instance_double(Digest::SHA256, hexdigest: 'abc123'))
         allow(File).to receive(:size).with(path).and_return(8)
       end
@@ -271,7 +273,7 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
       [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria run-as], 'deploy') }
       requests = stub_bolt_tasks_job
 
-      results = transport.batch_task([target, target2], task, {})
+      results = transport.batch_task([target, target2], ruby_task, {})
 
       starts = requests.select { |request| request[:action] == :run_no_wait }
       expect(starts.map { |request| request.slice(:identities, :run_as) })
@@ -356,7 +358,7 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
       stub_bolt_tasks_job
       expect(Bolt::Logger).not_to receive(:warn_once)
 
-      transport.batch_task([target2], task, {}, { run_as: 'deploy' })
+      expect(transport.batch_task([target2], ruby_task, {}, { run_as: 'deploy' }).first.value).to eq('result' => 'ok')
     end
 
     { 'tmpdir' => '/var/tmp', 'cleanup' => false }.each do |option, value|
@@ -412,7 +414,7 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
       it 'gives the targets whose arguments are longer as JSON than the agent accepts the error, and runs the targets with other arguments' do
         requests = stub_bolt_tasks_job
 
-        results = transport.batch_task_with([target, target2], task, target => { 'data' => 'x' * 102_390 }, target2 => { 'data' => 'small' })
+        results = transport.batch_task_with([target, target2], ruby_task, target => { 'data' => 'x' * 102_390 }, target2 => { 'data' => 'small' })
 
         expect(results.find { |result| result.target == target }.error_hash).to include(
           'kind' => 'bolt/choria-unsupported-task',
@@ -436,7 +438,7 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
 
       it 'gives the targets with arguments that the agent does not pass as JSON the error when the task takes its input from ' \
          'the environment only, names those arguments, and runs the targets with other arguments' do
-        environment_task = Bolt::Task.new(task_name, { 'input_method' => 'environment' }, task.files)
+        environment_task = Bolt::Task.new(task_name, { 'input_method' => 'environment' }, ruby_task.files)
         requests = stub_bolt_tasks_job
         arguments = { 'name' => 'web', 'ports' => [80, 443], 'tags' => { 'role' => 'web' }, 'owner' => nil, 'mirrors' => ['a', nil] }
 
