@@ -734,6 +734,20 @@ bolt command run 'sleep 300' --targets nodeA.example.com \
 Expected: Times out after ~5 seconds, kills the background process on the
 node (check debug logs for "Killed background process").
 
+**File extensions on a Windows node**
+
+Test that a Windows node refuses a script whose extension is not enabled.
+`winA.example.com` stands for a Windows node of the cluster:
+
+```bash
+echo '@echo hello' > /tmp/test.bat
+bolt script run /tmp/test.bat --targets winA.example.com
+```
+
+Expected: The script does not run. The error says that the `.bat` extension is
+not enabled and names `choria: extensions`. With `extensions: ['.bat']` in the
+target's `choria` config, the script prints `hello`.
+
 **Temp directory cleanup**
 
 ```bash

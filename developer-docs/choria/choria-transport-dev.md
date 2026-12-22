@@ -89,6 +89,7 @@ gem, which provides `MCollective::RPC::Client`. Despite the MCollective name
 | `lib/bolt/transport/choria/bolt_tasks.rb` | bolt_tasks agent execution: download, async start, status polling, stdout unwrapping. |
 | `lib/bolt/transport/choria/file_transfer.rb` | upload and download through the file_transfer client library: targets to identities, options, outcomes to results, and the connection and logger the library calls back into. |
 | `lib/bolt/transport/choria/command_builders.rb` | Platform-aware command generation for POSIX and Windows (PowerShell). |
+| `lib/bolt/shell/powershell.rb`, `lib/bolt/shell/powershell/snippets.rb` | The PowerShell shell of the other transports. Its class methods and snippets build the text that starts a script or a task on a Windows target. |
 | `lib/bolt/config/transport/choria.rb` | Config class: option declarations, defaults, validation. |
 | `lib/bolt/config/transport/options.rb` | Shared option schema definitions (Choria entries added alongside other transports). |
 | `lib/mcollective/agent/shell.ddl` | Bundled shell agent DDL for client-side validation. The file_transfer DDL is not bundled, since the agent module's client files bring it with the library. |
@@ -261,7 +262,7 @@ batch_task(N targets, task, args)
 
 Best-case total (single file task): 2 discovery + 1 mkdir + 1 upload + 1 chmod
 \+ 1 run file + 1 start + 1 list + 1 statuses + 1 job directory removal + 1
-cleanup = **11 RPC calls**.
+cleanup = **11 RPC calls**. A Windows target needs no chmod.
 
 The task's command, with its arguments, goes to the nodes in a run file (see
 Run files), so `shell.start` gets only a command that runs that file. Task
@@ -348,11 +349,12 @@ OS is detected during agent discovery via the `os.family` fact.
 - **POSIX**: `/usr/bin/env` for env vars, `Shellwords.shellescape` for
   escaping, `printf '%s'` for stdin piping, `base64 -d` for file uploads,
   `mkdir -m 700` for temp dirs
-- **Windows**: PowerShell `$env:` for env vars, single-quote doubling for
-  escaping, here-strings for stdin, `[Convert]::FromBase64String` for uploads,
-  `New-Item` for temp dirs with an ACL that leaves them open only to the
-  agent's account and the Administrators group, `powershell.exe
-  -EncodedCommand` for complex scripts
+- **Windows**: the PowerShell shell's text for commands, scripts, and tasks
+  (see PowerShell text on Windows), PowerShell `$env:` for env vars,
+  `[Convert]::FromBase64String` for uploads, `New-Item` for temp dirs with an
+  ACL that leaves them open only to the agent's account and the
+  Administrators group, `powershell.exe -EncodedCommand` for every command
+  that the shell agent gets
 
 `select_implementation` in `choria.rb` picks `.ps1` task files for Windows
 targets and `.sh` for POSIX, supporting mixed-platform batches.
@@ -364,10 +366,50 @@ platforms and polls them in one loop. A platform that started before the
 next one was built or staged would run with nobody polling it if that step
 raised.
 
-`batch_script` gives a `.ps1` script on a Windows target the `pwsh_params` of
-`run_script` as named parameters, through the same snippets as a task with
-the `powershell` input method (`powershell_params_command`), with Sensitive
-values unwrapped. Any other target or script gets the positional arguments.
+### PowerShell text on Windows
+
+On the shell path, a Windows target gets the PowerShell text that the
+PowerShell shell of the other transports builds for the same command, script,
+or task. A shell object needs a connection, which the transport does not have,
+so `command_builders.rb` calls the class methods of `Bolt::Shell::Powershell`
+and its `Snippets` module:
+
+| What runs | Text |
+|-----------|------|
+| A command | The command with `Snippets.exit_on_failure`, which exits with the exit code of a failing native program |
+| A `.ps1` script | `Snippets.run_script`, which reports the execution policy that stops a script |
+| A `.ps1` script with `pwsh_params`, or a `.ps1` task with the `powershell` input method | `Snippets.ps_task`, which passes named parameters, with Sensitive values unwrapped |
+| A `.ps1` task with the `environment` input method | `Snippets.try_catch` |
+| Any other script or task, and a `.ps1` task that reads stdin | `execute_process`, which starts a process of its own, pipes stdin to it in the console's output encoding, with no byte order mark from a UTF-8 console, and exits with its exit code |
+
+The process of a file is its entry of the `interpreters` option or the program
+for its extension (`process_from_extension`): `ruby.exe -S` for `.rb`,
+`puppet.bat apply` for `.pp`, `powershell.exe` for `.ps1`, and `cmd.exe /c`
+for the rest. A script uses the entry only with `script_interpreter`.
+
+`Snippets.shell_init` runs before every task and before a script with
+`pwsh_params`. It adds the directories of the OpenVox agent to `PATH` and
+`RUBYLIB` and defines the functions that parse the parameters. A task also
+gets its tmpdir in `PSModulePath`, so that it finds the PowerShell modules
+among its files.
+
+The `powershell.exe` call of the transport has no `-ExecutionPolicy` argument.
+The execution policy of the machine decides whether a `.ps1` file runs, like
+with the WinRM transport. A `.ps1` task that reads stdin is the exception,
+since `process_from_extension` starts it with `-ExecutionPolicy Bypass`.
+
+The transport keeps its own text for env vars, whose names it validates, for
+run files (see Run files), and for the tmpdir and its removal.
+
+### File extensions on Windows
+
+A Windows target runs `.ps1`, `.rb`, and `.pp` files and the types that the
+`extensions` or `interpreters` option adds. The controller checks a script and
+the executable of a task before any upload, on the shell path and on the
+bolt_tasks route, with the PowerShell shell's `validate_extensions`. When the
+check fails, the Windows targets of the batch get the error that the other
+transports give, with kind `puppetlabs.tasks/task_file_error` and issue code
+`FILETYPE_ERROR`, and the POSIX targets of the batch run the file.
 
 ## Key Function Deep Dives
 
@@ -505,7 +547,9 @@ The shell path for task execution must handle four input methods:
   (via `envify_params`). Injected with `/usr/bin/env` on POSIX, `$env:` on
   Windows. Non-string values are JSON-serialized.
 - **`stdin`**: Arguments are JSON-serialized and piped via `printf '%s'` on
-  POSIX, PowerShell here-strings on Windows.
+  POSIX, PowerShell here-strings on Windows. On Windows the task runs in a
+  process of its own, a `.ps1` file in a new `powershell.exe`, since a script
+  cannot read stdin inside the PowerShell that runs it.
 - **`both`**: Both mechanisms are used simultaneously.
 - **`powershell`**: A `.ps1` task on Windows gets the arguments as named
   parameters, through the same snippets the WinRM transport uses
@@ -613,9 +657,9 @@ task the agent cannot run as asked, with kind `bolt/choria-unsupported-task`
 and the hint to use the shell agent:
 
 - The `interpreters` option has an entry for the task's file type. A `.ps1`
-  task that gets its arguments as PowerShell parameters on a Windows target
-  is exempt, since it starts without the entry on the shell path and over
-  WinRM as well.
+  task on a Windows target that does not read its arguments from stdin is
+  exempt, since it starts without the entry on the shell path and over WinRM
+  as well.
 - The file list or the arguments are longer as JSON than the agent's DDL
   accepts. `ddl_input_limit` reads the limit, and a limit of 0 means none.
 - The target is a POSIX target, and the run-as user is longer than the
@@ -632,6 +676,17 @@ string. A `tmpdir` or `cleanup` that differs from its default gets the
 `choria_bolt_tasks_options` warning. An RPC error of the download or the
 start gets a sentence about the task on the OpenVox server and the hint to
 use the shell agent.
+
+The agent's `run_no_wait` action takes no environment for the task, so on
+Windows a task on this route misses 2 things that the shell path sets:
+
+- `PSModulePath` does not contain the directory with the task's files.
+- `RUBYLIB` is not set, and `PATH` gets only the `puppet\bin` directory of the
+  OpenVox agent, which the bolt_tasks agent adds itself.
+
+The bolt_tasks agent starts every `.ps1` task with `-ExecutionPolicy Bypass`.
+On the shell path, a `.ps1` task runs under the execution policy of the
+machine, unless it reads stdin (see PowerShell text on Windows).
 
 The route passes the run-as user to the agent's `run_no_wait` action as
 `run_as`, and the agent switches to the user itself. A Windows target gets
@@ -662,6 +717,11 @@ the timeout error says that the command may still be running. This does NOT
 apply to bolt_tasks (which has no kill mechanism). A bolt_tasks task that
 times out may still be running on the node, and its
 `bolt/choria-task-timeout` error says so.
+
+The `kill` action of shell agent 1.2.1 has no effect on a Windows node, since
+Ruby on Windows cannot send TERM to another process. So a job that runs past
+its timeout keeps running there. The transport sends the same request to every
+platform.
 
 ### Job directories
 
@@ -699,10 +759,12 @@ pipeline under `sh`, since `exec` would run `printf` as its own process with
 the task input in its arguments. For such a task `shell.kill` stops only `sh`.
 On Windows the start command reads the file into memory and removes it before
 it runs the content as a script block. A script block would hide a failing
-last command from `powershell.exe`, so the content ends with
-`if (-not $?) { exit 1 }`, which keeps the exit code the command would have
-had on its own. `run_command` uploads nothing, so its command and env vars
-still go through `shell.start`.
+last command from `powershell.exe`, so the content ends with the line of
+`Snippets.exit_on_failure`, which exits with the exit code of the failing
+script or program, or with 1 when there is none. A script or task that runs in
+a process of its own exits with that process's exit code before this line.
+`run_command` uploads nothing, so its command and env vars still go through
+`shell.start`.
 
 ### Run-as on the shell path
 
@@ -741,8 +803,9 @@ run-on target. The single-target methods differ from a batch in 3 ways:
   the task suits the target, like it does with the other transports. A batch
   reports that as the target's result.
 - `run_script` and `run_task` raise `Bolt::Node::FileError` when a
-  preparation step fails on the node, like they do with the other transports.
-  A batch reports that as the target's result.
+  preparation step fails on the node, or when a Windows target does not
+  accept the file's extension, like they do with the other transports. A
+  batch reports that as the target's result.
 - `download` puts the file into the destination itself. A batch gives each
   target a directory of its own under the destination.
 

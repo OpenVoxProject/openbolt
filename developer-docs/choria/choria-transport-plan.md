@@ -119,8 +119,11 @@ downloading from an OpenVox/Puppet Server:
 - Deterministic agent selection via `task-agent` config and `--choria-task-agent`
   CLI flag (no automatic fallback between agents)
 - Batched shell polling via `shell.list` + `shell.statuses` for scalability
-- Platform-aware command builders for POSIX and Windows (PowerShell)
+- Platform-aware command builders for POSIX and Windows (PowerShell), where
+  Windows targets get the PowerShell text of the other transports
 - Interpreter support via the `interpreters` config option
+- Control over the file types that Windows targets run via the `extensions`
+  config option
 
 ### Shell Agent Actions Used
 
