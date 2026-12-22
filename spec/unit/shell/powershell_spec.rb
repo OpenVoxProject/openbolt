@@ -156,6 +156,20 @@ describe Bolt::Shell::Powershell do
 
       expect(wrapper).to eq("#{'x' * 257}\r\nif (!$?) { if($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }")
     end
+
+    context "with streaming enabled" do
+      it "prints the output with the target and the name of the stream before each line" do
+        Bolt::Logger.stream = true
+        printed = []
+        allow(Bolt::Logger.logger(:stream)).to receive(:warn) { |text| printed << text }
+        # The first command gets the PowerShell version
+        allow(connection).to receive(:execute).and_return(mock_result, mock_result(stdout: "one\ntwo\n", stderr: "oops\n"))
+
+        shell.execute('my cool command')
+        expect(printed).to contain_exactly("[winrm://foo.example.com] out: one\n[winrm://foo.example.com] out: two",
+                                           "[winrm://foo.example.com] err: oops")
+      end
+    end
   end
 
   context "with a script or a task" do

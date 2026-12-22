@@ -202,6 +202,52 @@ describe Bolt::Shell::Bash do
       result = shell.execute('my cool command')
       expect(result.stderr.string).to include("This might be caused by the default tmpdir being mounted")
     end
+
+    it "does not set up the stream logger when streaming is disabled" do
+      allow(Bolt::Logger).to receive(:logger).with(any_args).and_call_original
+      expect(Bolt::Logger).not_to receive(:logger).with(:stream)
+      expect(connection).to receive(:execute).and_return(mock_result(stdout: "hello world"))
+
+      shell.execute('my cool command')
+    end
+
+    context "with streaming enabled" do
+      let(:printed) { [] }
+
+      before :each do
+        Bolt::Logger.stream = true
+        allow(Bolt::Logger.logger(:stream)).to receive(:warn) { |text| printed << text }
+      end
+
+      it "prints the output with the target and the name of the stream before each line, without the noexec message" do
+        execute_result = mock_result(stdout: "one\n\ntwo", stderr: "Permission denied\n", exitcode: 126)
+        expect(connection).to receive(:execute).and_return(execute_result)
+
+        shell.execute('my cool command')
+        expect(printed).to contain_exactly("[foo.example.com] out: one\n[foo.example.com] out: \n[foo.example.com] out: two",
+                                           "[foo.example.com] err: Permission denied")
+      end
+
+      it "prints the output while the command still runs" do
+        execute_result = mock_result(stdout: "hello world", read_stdin: true)
+        expect(connection).to receive(:execute).and_return(execute_result)
+        # Without this wait, the command could write its output only after the shell has closed its stdin, and end
+        # before the shell reads it. The shell would then print the output after the command has ended.
+        execute_result[1].wait_readable
+
+        shell.execute('my cool command', stdin: "some input")
+        expect(printed).to eq(["[foo.example.com] out: hello world"])
+      end
+
+      it "prints what a command that runs with sudo writes to stderr, and not the sudo prompt" do
+        inventory.set_config(target, 'ssh', 'run-as' => 'soandso', 'sudo-password' => 'my-password')
+        execute_result = mock_result(stderr: "a lecture\n#{described_class::SUDO_PROMPT}")
+        expect(connection).to receive(:execute).and_return(execute_result)
+
+        shell.execute('my cool command', sudoable: true)
+        expect(printed).to eq(["[foo.example.com] err: a lecture"])
+      end
+    end
   end
 
   describe "#make_tmpdir" do

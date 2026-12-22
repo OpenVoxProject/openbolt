@@ -326,12 +326,7 @@ module Bolt
           encoding = out.external_encoding
           out.binmode
           to_print = out.read.force_encoding(encoding)
-          if !to_print.chomp.empty? && @stream_logger
-            formatted = to_print.lines.map do |msg|
-              "[#{@target.safe_name}] out: #{msg.chomp}"
-            end.join("\n")
-            @stream_logger.warn(formatted)
-          end
+          Bolt::Logger.log_stream(to_print, 'out', target)
           result.stdout        << to_print
           result.merged_output << to_print
         end
@@ -339,12 +334,7 @@ module Bolt
           encoding = err.external_encoding
           err.binmode
           to_print = err.read.force_encoding(encoding)
-          if !to_print.chomp.empty? && @stream_logger
-            formatted = to_print.lines.map do |msg|
-              "[#{@target.safe_name}] err: #{msg.chomp}"
-            end.join("\n")
-            @stream_logger.warn(formatted)
-          end
+          Bolt::Logger.log_stream(to_print, 'err', target)
           result.stderr        << to_print
           result.merged_output << to_print
         end

@@ -146,6 +146,61 @@ describe Bolt::Logger do
     end
   end
 
+  describe '::configure_stream' do
+    it 'warns once that streaming is experimental' do
+      expect(Bolt::Logger).to receive(:warn_once).with('stream_experimental', /The 'stream' option is experimental/)
+
+      Bolt::Logger.configure_stream
+    end
+  end
+
+  describe '::log_stream' do
+    let(:target) { Bolt::Inventory.empty.get_target('node1.example.com') }
+    let(:printed) { [] }
+
+    before :each do
+      Logging.reset
+      Bolt::Logger.initialize_logging
+      allow(Bolt::Logger).to receive(:warn_once)
+      allow($stdout).to receive(:write) { |text| printed << text }
+      Bolt::Logger.stream = true
+      Bolt::Logger.configure_stream
+    end
+
+    it 'prints each line to stdout after the target and the name of the stream' do
+      Bolt::Logger.log_stream("one\n\ntwo\r\nthree", 'err', target)
+
+      expect(printed.join).to eq("[node1.example.com] err: one\n" \
+                                 "[node1.example.com] err: \n" \
+                                 "[node1.example.com] err: two\n" \
+                                 "[node1.example.com] err: three\n")
+    end
+
+    it 'prints nothing for empty text or a single line break' do
+      ['', "\n"].each { |text| Bolt::Logger.log_stream(text, 'out', target) }
+
+      expect(printed).to be_empty
+    end
+
+    it 'prints nothing when streaming is disabled' do
+      Bolt::Logger.stream = false
+
+      Bolt::Logger.log_stream("one\n", 'out', target)
+
+      expect(printed).to be_empty
+    end
+
+    it 'leaves the text out of the logs of the root logger' do
+      log = Logging.appenders.string_io('log')
+      Logging.logger[:root].appenders = log
+
+      Bolt::Logger.log_stream("streamed\n", 'out', target)
+
+      expect(printed.join).to include('streamed')
+      expect(log.read.to_s).not_to include('streamed')
+    end
+  end
+
   describe '::flush_queue' do
     let(:mock_logger) do
       double('mock_logger', warn: nil)

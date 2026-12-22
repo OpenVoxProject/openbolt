@@ -99,6 +99,37 @@ module Bolt
       @stream = stream
     end
 
+    # Sets up the logger that log_stream prints with, and warns that streaming
+    # is experimental. This has to run before the first log_stream.
+    #
+    def self.configure_stream
+      warn_once("stream_experimental",
+                "The 'stream' option is experimental, and might " \
+                "include breaking changes between minor versions.")
+      @stream_logger = logger(:stream)
+      # Don't send stream messages to the parent logger
+      @stream_logger.additive = false
+
+      # Log stream messages without any other data or color
+      pattern = Logging.layouts.pattern(pattern: '%m\n')
+      @stream_logger.appenders = Logging.appenders.stdout(
+        'console',
+        layout: pattern
+      )
+    end
+
+    # Prints output of a target to the console when streaming is enabled. Each
+    # line starts with the target and the name of the stream, 'out' or 'err'.
+    #
+    def self.log_stream(to_print, stream_name, target)
+      return if !stream || to_print.chomp.empty?
+
+      formatted = to_print.lines.map do |msg|
+        "[#{target.safe_name}] #{stream_name}: #{msg.chomp}"
+      end.join("\n")
+      @stream_logger.warn(formatted)
+    end
+
     # A helper to ensure the Logging library is always initialized with our
     # custom log levels before retrieving a Logger instance.
     def self.logger(name)

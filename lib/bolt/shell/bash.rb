@@ -416,7 +416,7 @@ module Bolt
           ready_read = select([err], nil, nil, timeout * 5)
           to_print = check_sudo(err, inp, options[:stdin]) if ready_read
           unless to_print.nil?
-            log_stream(to_print, 'err')
+            Bolt::Logger.log_stream(to_print, 'err', target)
             read_streams[err]           << to_print
             result_output.merged_output << to_print
           end
@@ -435,7 +435,7 @@ module Bolt
                        else
                          stream.readpartial(CHUNK_SIZE)
                        end
-            log_stream(to_print, stream_name)
+            Bolt::Logger.log_stream(to_print, stream_name, target)
             read_streams[stream]        << to_print
             result_output.merged_output << to_print
           rescue EOFError
@@ -477,7 +477,7 @@ module Bolt
           stream_name = stream == out ? 'out' : 'err'
           loop {
             to_print = stream.read_nonblock(CHUNK_SIZE)
-            log_stream(to_print, stream_name)
+            Bolt::Logger.log_stream(to_print, stream_name, target)
             read_streams[stream]        << to_print
             result_output.merged_output << to_print
           }
@@ -507,15 +507,6 @@ module Bolt
         t&.terminate if t&.alive?
         @logger.trace { "Command aborted" }
         raise
-      end
-
-      private def log_stream(to_print, stream_name)
-        if !to_print.chomp.empty? && @stream_logger
-          formatted = to_print.lines.map do |msg|
-            "[#{@target.safe_name}] #{stream_name}: #{msg.chomp}"
-          end.join("\n")
-          @stream_logger.warn(formatted)
-        end
       end
     end
   end
