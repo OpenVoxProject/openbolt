@@ -222,6 +222,20 @@ describe Bolt::Transport::Choria::Apply::Collector do
         expect(output.values_at(:stdout, :stderr).map(&:encoding)).to eq([Encoding::UTF_8, Encoding::UTF_8])
       end
 
+      it 'prints the output of each run with streaming enabled, from the same requests and with the same result as without it' do
+        printed = []
+        allow(Bolt::Logger.logger(:stream)).to receive(:warn) { |text| printed << text }
+        stub_status([make_apply_status_result(target, stdout_size: 11), make_apply_status_result(target2, exitcode: 1, stderr_size: 5)])
+        stub_output(target => { 'stdout' => "{\n  \"a\": 1}", 'stderr' => '' }, target2 => { 'stdout' => '', 'stderr' => "oops\n" })
+        without = [collector.collect([target, target2], job, 30), output_requests.dup]
+        output_requests.clear
+        Bolt::Logger.stream = true
+
+        expect([collector.collect([target, target2], job, 30), output_requests]).to eq(without)
+        expect(printed).to eq(["[choria://node1.example.com] out: {\n[choria://node1.example.com] out:   \"a\": 1}",
+                               '[choria://node2.example.com] err: oops'])
+      end
+
       it 'waits rpc-timeout for a status reply and file-transfer-timeout for an output page' do
         inventory.set_config(target, %w[choria rpc-timeout], 20)
         inventory.set_config(target, %w[choria file-transfer-timeout], 600)

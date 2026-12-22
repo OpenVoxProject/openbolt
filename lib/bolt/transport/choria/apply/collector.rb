@@ -18,8 +18,8 @@ module Bolt
 
           # Polls the status of the job until each run has ended or the
           # timeout has passed, and then fetches the output of each run that
-          # ended with an exit code. Every target is in exactly one of :outputs
-          # and :failures.
+          # ended with an exit code. With streaming enabled, it prints that
+          # output. Every target is in exactly one of :outputs and :failures.
           #
           # @param targets [Array<Bolt::Target>] The targets whose run was started
           # @param job [String] The job
@@ -87,6 +87,8 @@ module Bolt
             end
 
             outputs, fetch_failures = fetch_output(ended, job)
+            streamer = OutputStreamer.new if Bolt::Logger.stream
+            outputs.each { |target, output| streamer&.print(target, output[:stdout], output[:stderr], ended: true) }
             { outputs: outputs, failures: failures.merge(fetch_failures), timed_out: timed_out, unknown: unknown }
           end
 
