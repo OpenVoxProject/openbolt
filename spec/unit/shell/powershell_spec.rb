@@ -81,6 +81,121 @@ describe Bolt::Shell::Powershell do
     end
   end
 
+  describe "#process_from_extension" do
+    it "starts a .ps1 file in a powershell.exe that bypasses the execution policy, whatever the case of the extension" do
+      expect(shell.process_from_extension('C:\my dir\task.PS1')).to eq(
+        ['powershell.exe', ['-NoProfile', '-NonInteractive', '-NoLogo', '-ExecutionPolicy', 'Bypass', '-File', 'C:\my dir\task.PS1']]
+      )
+    end
+
+    it "starts a .pp file with puppet.bat apply" do
+      expect(shell.process_from_extension('C:\my dir\task.pp')).to eq(['puppet.bat', ['apply', '"C:\my dir\task.pp"']])
+    end
+
+    it "starts any other file through cmd.exe, which runs it by its file type association" do
+      expect(shell.process_from_extension('C:\my dir\task.py')).to eq(['cmd.exe', ['/c', '"C:\my dir\task.py"']])
+    end
+  end
+
+  describe "#execute_process" do
+    # The text around the command, which sets up the console and exits with the program's exit code
+    def process_script(command)
+      <<~PS
+        if ([Console]::InputEncoding -eq [System.Text.Encoding]::UTF8) {
+          [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $False
+        }
+        if ([Console]::OutputEncoding -eq [System.Text.Encoding]::UTF8) {
+          [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $False
+        }
+        $OutputEncoding = [Console]::OutputEncoding
+        #{command}
+        if (-not $? -and ($LASTEXITCODE -eq $null)) { exit 1 }
+        exit $LASTEXITCODE
+      PS
+    end
+
+    it "calls the program with every argument in single quotes" do
+      expect(shell.execute_process('ruby.exe', ['-S', "it's.rb"])).to eq(process_script("& 'ruby.exe' '-S' 'it''s.rb'"))
+    end
+
+    it "pipes stdin to the program from a here-string that starts and ends on lines of its own" do
+      expect(shell.execute_process('ruby.exe', ['task.rb'], '{"name":"it\'s"}')).to eq(
+        process_script("$command_stdin = @'\n{\"name\":\"it's\"}\n'@\n\n$command_stdin | & 'ruby.exe' 'task.rb'\n")
+      )
+    end
+
+    it "keeps the quotes of a program path that is already quoted" do
+      expect(shell.execute_process("'C:\\my dir\\ruby.exe'", ['task.rb'])).to eq(process_script("& 'C:\\my dir\\ruby.exe' 'task.rb'"))
+      expect(shell.execute_process('"C:\my dir\ruby.exe"', ['task.rb'])).to eq(process_script("& \"C:\\my dir\\ruby.exe\" 'task.rb'"))
+    end
+  end
+
+  describe "#execute" do
+    it "sends a command that is too long for the connection in a file that exits with the exit code of a failing program" do
+      allow(shell).to receive(:make_tmpdir).and_return('C:\temp\abc')
+      allow(SecureRandom).to receive(:uuid).and_return('test-uuid')
+      wrapper = nil
+      allow(connection).to receive(:upload_file) { |file, _destination| wrapper = file.read }
+      expect(connection).to receive(:execute)
+        .with('powershell.exe -NoProfile -NonInteractive -NoLogo -ExecutionPolicy Bypass -File C:\temp\abc/test-uuid_wrapper.ps1')
+        .and_return(mock_result)
+
+      shell.execute('x' * 257)
+
+      expect(wrapper).to eq("#{'x' * 257}\r\nif (!$?) { if($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }")
+    end
+  end
+
+  context "with a script or a task" do
+    let(:executed) { [] }
+    let(:ruby_task) { Bolt::Task.new('sample::task', { 'input_method' => 'stdin' }, [{ 'name' => 'task.rb', 'path' => '/modules/sample/tasks/task.rb' }]) }
+
+    before(:each) do
+      allow(connection).to receive_messages(max_command_length: nil, upload_file: nil)
+      allow(connection).to receive(:execute) do |command|
+        executed << command
+        mock_result
+      end
+      allow(shell).to receive(:make_tmpdir).and_return('C:\my tmp')
+    end
+
+    it "starts a script by its extension, with quotes around the arguments that contain a space" do
+      shell.run_script('/scripts/script.rb', ['plain', 'with space'])
+
+      expect(executed).to include(a_string_including(%(\n& 'ruby.exe' '-S' '"C:\\my tmp\\script.rb"' 'plain' '"with space"'\n)))
+    end
+
+    it "starts a script with its interpreter, with quotes around the interpreter's arguments and the script's path that contain a space" do
+      inventory.set_config(target, %w[winrm interpreters], { 'rb' => ['ruby.exe', '-r', 'my lib'] })
+
+      shell.run_script('/scripts/script.rb', ['plain'], { script_interpreter: true })
+
+      expect(executed).to include(a_string_including(%(\n& 'ruby.exe' '-r' '"my lib"' '"C:\\my tmp\\script.rb"' 'plain'\n)))
+    end
+
+    it "refuses a script whose extension is not enabled and uploads nothing" do
+      expect(connection).not_to receive(:upload_file)
+
+      expect { shell.run_script('/scripts/script.py', []) }.to raise_error(Bolt::Node::FileError, /File extension \.py is not enabled/)
+    end
+
+    it "starts a task by its extension and pipes the arguments to it as JSON" do
+      shell.run_task(ruby_task, { 'name' => 'value' })
+
+      expect(executed).to include(
+        a_string_including(%($command_stdin = @'\n{"name":"value"}\n'@\n\n$command_stdin | & 'ruby.exe' '-S' '"C:\\my tmp\\task.rb"'\n))
+      )
+    end
+
+    it "starts a task with its interpreter, without quotes of its own around the task's path" do
+      inventory.set_config(target, %w[winrm interpreters], { 'rb' => ['ruby.exe', '-r', 'my lib'] })
+
+      shell.run_task(ruby_task, {})
+
+      expect(executed).to include(a_string_including(%($command_stdin | & 'ruby.exe' '-r' 'my lib' 'C:\\my tmp\\task.rb'\n)))
+    end
+  end
+
   describe "Snippets.run_script" do
     it "sends each argument as base64, so a line that would end a here-string stays in the argument" do
       argument = "first\n'@\nWrite-Output 'second'"
