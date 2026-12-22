@@ -32,6 +32,9 @@ module Bolt
             added = text.byteslice(@printed[stream].bytesize..)
             complete = ended ? added : added.rpartition("\n").first(2).join
             @unfinished[stream] = added.byteslice(complete.bytesize..)
+            # The text of a job that has ended has to stay too. Otherwise, a
+            # bolt_tasks round that is repeated because 1 of its requests
+            # failed would print the output of the job again.
             @printed[stream] = ended ? text : @printed[stream] + complete
             Bolt::Logger.log_stream(complete, stream_name, target)
           end

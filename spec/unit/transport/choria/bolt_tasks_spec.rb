@@ -1007,4 +1007,113 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
       end
     end
   end
+
+  describe 'streaming' do
+    let(:printed) { [] }
+
+    before(:each) do
+      allow(Bolt::Logger.logger(:stream)).to receive(:warn) { |text| printed << text }
+    end
+
+    context 'with 1 task id' do
+      include_context 'choria task file stubs'
+
+      before(:each) do
+        stub_agents(target, %w[rpcutil bolt_tasks])
+      end
+
+      # Runs a task that answers the status requests with the given replies,
+      # where nil is no reply, and expects the requests and the result of a
+      # run without streaming.
+      def stream_task(*replies)
+        without, with = [false, true].map do |stream|
+          Bolt::Logger.stream = stream
+          remaining = replies.dup
+          requests = stub_bolt_tasks_job { [remaining.shift].compact }
+          [transport.batch_task([target], task, {}).first.value, requests]
+        end
+        expect(with).to eq(without)
+      end
+
+      it 'prints the complete lines that a task adds to its output in each round and the rest when it has completed' do
+        stream_task(make_task_status_result(target, stdout: { '_output' => "one\ntw" }.to_json, completed: false),
+                    make_task_status_result(target, stdout: { '_output' => "one\ntwo\n" }.to_json, stderr: "oops\n", completed: false),
+                    make_task_status_result(target, stdout: { '_output' => "one\ntwo\nthree" }.to_json, stderr: "oops\n"))
+
+        expect(printed).to eq(['[choria://node1.example.com] out: one',
+                               '[choria://node1.example.com] out: two', '[choria://node1.example.com] err: oops',
+                               '[choria://node1.example.com] out: three'])
+      end
+
+      it 'prints the unfinished last line of a task at its timeout, like a prompt, and when its target stops answering' do
+        inventory.set_config(target, %w[choria task-timeout], 2)
+        now = 0
+        allow(Process).to receive(:clock_gettime).and_call_original
+        allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { now }
+        allow(transport).to receive(:sleep) { |seconds| now += seconds }
+        waiting = make_task_status_result(target, stdout: { '_output' => "step 1\nPassword: " }.to_json, completed: false)
+
+        stream_task(waiting, waiting)
+        stream_task(waiting, nil)
+
+        expect(printed).to eq(['[choria://node1.example.com] out: step 1', '[choria://node1.example.com] out: Password: '] * 2)
+      end
+
+      it 'prints a JSON object once, when the task has completed' do
+        stream_task(make_task_status_result(target, stdout: { '_output' => "{\n\"status\":" }.to_json, completed: false),
+                    make_task_status_result(target, stdout: '{"status":"ok"}', stderr: "almost done\n", completed: false),
+                    make_task_status_result(target, stdout: '{"status":"ok"}', stderr: "almost done\n"))
+
+        expect(printed).to eq(['[choria://node1.example.com] err: almost done', '[choria://node1.example.com] out: {"status":"ok"}'])
+      end
+
+      it 'prints all of a JSON object when the task had printed only an empty line in an earlier round' do
+        stream_task(make_task_status_result(target, stdout: { '_output' => "\n" }.to_json, completed: false),
+                    make_task_status_result(target, stdout: '{"status":"ok"}'))
+
+        expect(printed).to eq(['[choria://node1.example.com] out: {"status":"ok"}'])
+      end
+
+      it 'prints a JSON object whose _output is not text as the object' do
+        stream_task(make_task_status_result(target, stdout: '{"_output":5}'))
+
+        expect(printed).to eq(['[choria://node1.example.com] out: {"_output":5}'])
+      end
+
+      it 'prints the text of a task that failed without the error that the agent adds' do
+        stream_task(make_task_status_result(target, stdout: { '_output' => "it broke\n", '_error' => agent_error }.to_json, exitcode: 1))
+
+        expect(printed).to eq(['[choria://node1.example.com] out: it broke'])
+      end
+
+      it 'does not print the error of a task wrapper that failed' do
+        wrapper_error = { '_error' => { 'kind' => 'choria.tasks/wrapper-error', 'msg' => 'The task wrapper failed to run' } }
+
+        stream_task(make_task_status_result(target, stdout: wrapper_error.to_json.to_json))
+
+        expect(printed).to be_empty
+      end
+    end
+
+    context 'with targets that have different task ids' do
+      include_context 'a Linux and a Windows target for cross_platform_task'
+
+      it 'prints nothing twice when a round is repeated because 1 of its requests failed' do
+        Bolt::Logger.stream = true
+        failed = false
+        stub_bolt_tasks_job do |request, identities|
+          if request[:task_id] == 'task-2' && !failed
+            failed = true
+            raise StandardError, 'NATS connection lost'
+          end
+
+          identities.map { |identity| make_task_status_result(identity) }
+        end
+
+        transport.batch_task([target, target2], cross_platform_task, {})
+
+        expect(printed).to eq(['[choria://node1.example.com] out: {"result":"ok"}', '[choria://node2.example.com] out: {"result":"ok"}'])
+      end
+    end
+  end
 end
