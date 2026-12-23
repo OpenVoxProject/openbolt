@@ -102,10 +102,7 @@ module Bolt
           def fetch_output(ended, job)
             content = ended.keys.to_h { |target| [target, { 'stdout' => ''.b, 'stderr' => ''.b }] }
             failures = {}
-            # At the default page size, the replies of one round of 48 targets stay
-            # under 3/4 of the 64 MiB that the broker buffers for a connection.
-            # The file transfer library downloads in rounds of the same size.
-            ended.keys.each_slice(48).with_index(1) do |group, round|
+            ended.keys.each_slice(LARGE_REPLY_BATCH_SIZE).with_index(1) do |group, round|
               { 'stdout' => :stdout_size, 'stderr' => :stderr_size }.each do |stream, size_key|
                 0.step(by: @message_data_bytes) do |offset|
                   pending = group.select { |target| !failures.key?(target) && ended[target][size_key] > offset }

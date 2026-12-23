@@ -278,6 +278,61 @@ module BoltSpec
       starts
     end
 
+    # Answers shell.start and the poll requests as nodes whose jobs go through
+    # the given states, one for each second, and stay in the last one. Returns
+    # the list that records each poll request with the identities it went to.
+    # The clock moves with every sleep, and by the 30 seconds of rpc-timeout
+    # with every poll request that a node does not answer.
+    #
+    # A state has the :stdout, :stderr, :status, and :exitcode of the job. A
+    # job without an :exitcode runs. :replies has the reply to an action that
+    # replaces the usual one, where nil is no reply and :failed fails the
+    # request.
+    #
+    #   polls = stub_shell_jobs(target => [{ stdout: "one\n" }, { stdout: "one\ntwo", exitcode: 0 }], target2 => [{ replies: { list: nil } }])
+    def stub_shell_jobs(states)
+      polls = []
+      now = 0
+      allow(Process).to receive(:clock_gettime).and_call_original
+      allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { now }
+      allow(transport).to receive(:sleep) { |seconds| now += seconds }
+      handles = states.each_key.with_index(1).to_h { |each_target, number| [each_target, format('%08d-0000-4000-8000-000000000000', number)] }
+      allow(mock_rpc_client).to receive(:start) do
+        handles.map { |each_target, handle| make_shell_start_result(each_target, handle: handle) }
+      end
+      %i[list statuses].each do |action|
+        allow(mock_rpc_client).to receive(action) do |**request|
+          identities = mock_rpc_client.options[:filter]['identity'].dup
+          polls << [action, identities]
+          replies = states.filter_map do |each_target, target_states|
+            next unless identities.include?(transport.choria_identity(each_target))
+
+            state = target_states[now - 1] || target_states.last
+            replaced = state.fetch(:replies, {})
+            raise StandardError, 'broker went away' if replaced[action] == :failed
+            next replaced[action] if replaced.key?(action)
+
+            status = state.fetch(:status) { state[:exitcode] ? 'stopped' : 'running' }
+            handle = handles[each_target]
+            if action == :list
+              next make_shell_list_result(each_target, handle, status: status)
+            end
+
+            # The agent has an entry for every handle of the request.
+            statuses = request[:handles].to_h { |other| [other, { 'status' => 'error', 'error' => 'No such file or directory' }] }
+            job = { 'status' => status, 'stdout' => state.fetch(:stdout, ''), 'stderr' => state.fetch(:stderr, '') }
+            job['exitcode'] = state[:exitcode] if status == 'stopped'
+            statuses[handle] = job
+            make_rpc_result(sender: each_target, data: { statuses: statuses })
+          end
+          now += 30 if replies.size < identities.size
+          replies
+        end
+      end
+      allow(mock_rpc_client).to receive(:kill) { mock_rpc_client.options[:filter]['identity'].map { |identity| make_rpc_result(sender: identity) } }
+      polls
+    end
+
     # Rebuild the files that shell.run upload commands wrote, from the
     # commands in the order they ran. Returns a hash of path to content.
     #

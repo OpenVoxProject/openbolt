@@ -18,7 +18,8 @@ module Bolt
       # Shared polling loop for the task, shell, and apply routes. Handles sleep
       # timing, round counting, RPC failure retry, and deadline enforcement.
       #
-      # The block receives the remaining targets each round and returns:
+      # The block receives the remaining targets each round, and whether the
+      # round is the last one, and returns:
       #   { done: {target => output_hash}, rpc_failed: bool }
       #
       # @param targets [Array, Hash] Initial targets to poll (duped internally)
@@ -45,7 +46,7 @@ module Bolt
           # with it, a job that finished during that wait and before the
           # deadline would count as timed out.
           last_round = Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
-          round = yield(remaining)
+          round = yield(remaining, last_round)
 
           if round[:rpc_failed]
             poll_failures += 1

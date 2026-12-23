@@ -9,6 +9,17 @@ module Bolt
       # after this many rounds in a row without a usable reply.
       RPC_FAILURE_RETRIES = 3
 
+      # The largest message that the Choria broker takes, in bytes. It is
+      # nats-server's default, which Choria has no setting for.
+      BROKER_MESSAGE_BYTES = 1_048_576
+
+      # Targets per request for replies that can be as large as the broker
+      # takes. All replies arrive on the client's one connection. The broker
+      # buffers 64 MiB for it and stalls the senders past 3/4 of that, which
+      # is 48 messages of the largest size. The file transfer library
+      # downloads from as many nodes at a time.
+      LARGE_REPLY_BATCH_SIZE = 48
+
       # One-time setup of the local MCollective client connection to the
       # NATS broker. MCollective::Config.loadconfig must only be called
       # once since it loads plugins via PluginManager.loadclass, and a
