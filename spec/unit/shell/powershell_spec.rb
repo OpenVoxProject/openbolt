@@ -163,6 +163,12 @@ describe Bolt::Shell::Powershell do
         expect(programs).to eq(["& 'ruby.exe' '-r' 'mylib' 'C:\\temp\\abc\\script.rb'"] * 2)
         expect(target.options['interpreters']).to eq('.rb' => %w[ruby.exe -r mylib])
       end
+
+      it "passes arguments that are not strings as strings" do
+        shell.run_script('/path/to/script.rb', [5, true])
+
+        expect(programs.first).to end_with(" '5' 'true'")
+      end
     end
 
     describe "#run_task" do

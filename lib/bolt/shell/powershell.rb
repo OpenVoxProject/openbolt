@@ -78,6 +78,7 @@ module Bolt
 
       def escape_arguments(arguments)
         arguments.map do |arg|
+          arg = arg.to_s
           if arg =~ / /
             "\"#{arg}\""
           else
