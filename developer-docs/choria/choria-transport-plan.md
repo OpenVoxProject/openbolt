@@ -26,7 +26,7 @@ which Choria agents are available on the remote nodes:
 | Phase 2 | shell >= 1.2.1 (separate install) | `run_command`, `run_script`, `run_task` (local tasks) |
 | Phase 3 | bolt_tasks (shell optional for local tasks) | [foreman_openbolt](https://github.com/overlookinfra/foreman_openbolt) and [smart_proxy_openbolt](https://github.com/overlookinfra/smart_proxy_openbolt) run tasks over the Choria transport |
 | Phase 4 | file_transfer >= 1.1.0 (separate install) | `upload`, `download` (any size, chunked) |
-| Phase 5 | (all above) | Full plan support including apply blocks |
+| Phase 5 | openbolt_apply >= 1.0.0 (separate install) | Apply blocks, `apply_prep`, `get_resources`, and with them full plan support |
 
 ---
 
@@ -53,7 +53,7 @@ Key points:
   NATS pub/sub delivers it in parallel.
 - **DDLs are mandatory.** The MCollective RPC client loads an agent's DDL at
   construction time. DDLs for `rpcutil` and `bolt_tasks` ship with the gem.
-  The shell DDL is bundled with OpenBolt.
+  The shell and openbolt_apply DDLs are bundled with OpenBolt.
 
 ### Transport Design
 
@@ -159,9 +159,7 @@ Phase 4 provides `upload` and `download` via the `file_transfer` Choria
 agent, which sends and receives files of any size, chunked to stay under the
 NATS message size limit. There is no upper bound on file size. Both sides
 stream one chunk at a time, so memory use is bounded by the chunk size, not
-the file size. In Phase 5 the bolt_tasks path also uses this agent to deliver
-the apply helpers' arguments, which exceed that agent's input limit, as a
-file on the target.
+the file size.
 
 Transferring files this way is nowhere near as efficient as a download from a
 file server. Every chunk is a signed, base64-encoded RPC round trip. The agent
@@ -174,8 +172,6 @@ file server, not on Choria.
 - Fleet scale: a few MB to 10,000 nodes, or from 10,000 nodes, across several
   collectives and through federated brokers
 - Windows targets
-- Apply in Phase 5 runs without the shell agent, so the bolt_tasks path uses
-  this agent for large task arguments
 
 ### Constraints
 
@@ -202,9 +198,6 @@ file server, not on Choria.
 - The shell agent DDL caps the `command` input at 10,240 characters, so the
   shell path's inline base64 upload carries at most about 7.5KB of raw
   content per call.
-- The bolt_tasks agent caps task input at 100KB and only runs task files it
-  fetches from an OpenVox/Puppet Server. Apply passes the catalog and a
-  plugin tarball as task arguments, which run to hundreds of KB.
 
 ### Background: NATS and Choria Constraints
 
@@ -408,8 +401,8 @@ smaller batch.
 **Task arguments and files.** The shell path does not use this agent. Its
 task files and arguments travel inside shell commands, in chunks that each
 fit the shell agent's command limit, so each agent works on its own where a
-deployment allows only one of them. The bolt_tasks path delivers OpenBolt's
-apply helper arguments with a plain upload in Phase 5.
+deployment allows only one of them. An apply sends its files through its own
+agent (see [Phase 5](#phase-5-full-plan-support)).
 
 **Windows.** The DDL and protocol are platform neutral. Running a Ruby
 script as an external agent needs a launcher on Windows, which the module
@@ -469,90 +462,80 @@ All OpenBolt plan features work with the Choria transport, including:
 - Parallel execution within plans
 - Variables, iterators, conditionals
 
-### What Already Works
+### Plan Functions
 
-With Phases 1+2+4, the following plan functions should work automatically
-because they delegate to the transport's public methods:
+Plan functions and apply blocks reach the transport through its batch methods:
 - `run_command()` via transport.batch_command
 - `run_script()` via transport.batch_script
-- `run_task()` via transport.batch_task
+- `run_task()`, `apply_prep()`, and `get_resources()` via transport.batch_task
 - `upload_file()` via transport.batch_upload
 - `download_file()` via transport.batch_download
+- Apply blocks via transport.batch_task_with
 
-### Requirements
+### Design
 
-- Apply must not require the shell agent. It runs through the bolt_tasks
-  agent and the Phase 4 file_transfer agent.
+An apply block, `apply_prep`, and `get_resources` each run a helper script on
+the targets. OpenBolt ships the helpers in `libexec`:
 
-### Targets Without the Agent
+| Plan step | Helper | Arguments |
+|-----------|--------|-----------|
+| Apply block | `apply_catalog.rb` | Catalog, plugin tarball |
+| `apply_prep` | `custom_facts.rb` | Plugin tarball |
+| `get_resources` | `query_resources.rb` | Resources, plugin tarball |
+
+The controller compiles the catalog of each target, Hiera lookups included.
+The plugin tarball contains what the helper needs from the controller's
+modules, such as types, providers, and custom facts.
+
+The transport runs the helpers through the `openbolt_apply` agent, a Choria
+external agent written in Ruby. An apply needs this Choria agent and the
+OpenVox agent on the target, and none of the agents of the other phases. The
+bolt_tasks agent does not fit, since it only runs task files it fetches from
+an OpenVox/Puppet Server and caps task input at 100KB, which a catalog and a
+plugin tarball can exceed. An apply must also work where a deployment does not
+allow the shell agent. The DDL, semantics, and specs of the openbolt_apply
+agent live in the
+[openbolt_apply-agent](https://github.com/overlookinfra/openbolt_apply-agent)
+repository.
+
+The targets of a batch run a helper as one job, with these actions in order:
+
+| Action | Usage | Response |
+|--------|-------|----------|
+| `put` | Write a chunk of the helper, the plugins, or the arguments to the job directory | `sha256` |
+| `run` | Start the helper under a supervisor that stops it after `apply-timeout` | `started` |
+| `status` | Report whether and how the run ended | `completed`, `exitcode`, `timed_out`, `error`, `stdout_size`, `stderr_size` |
+| `output` | Read a page of the helper's stdout or stderr | `data` |
+| `cleanup` | Stop a helper that still runs and remove the job directory | `removed` |
+
+The controller sends the helper with every job, so the helper matches the
+installed OpenBolt version. The supervisor runs on the node, so a run stops at
+its deadline even when the controller is gone. `apply-timeout` is 3600 seconds
+by default. For the RPC calls of a job and the rules for its cleanup, see
+[choria-transport-dev.md](choria-transport-dev.md#apply-on-n-targets).
+
+Authorization stays with Choria. The agent runs the helper with the privileges
+of the Choria server, so a caller allowed `put` and `run` can run any Ruby code
+on the node. Grant the agent only to OpenBolt controllers.
+
+### Targets Without the OpenVox Agent
 
 A node that runs only the Choria server can execute nothing. The built-in
-Go agents are read-only or configure the server, and every Ruby agent,
-bolt_tasks and file_transfer included, needs the OpenVox agent's Ruby and
-is installed by Choria's Puppet modules. `apply_prep` therefore cannot
-install the agent through this transport.
-
-A Choria target must already run the OpenVox agent and Choria's Ruby
-agents. The transport detects the agent through discovery, skips the
-install hook when it is present, and fails early with a message naming
-the prerequisite when it is not. This is a documented parity exception,
-and the file_transfer agent gets no execute action.
-
-If users need `apply_prep` to install the agent, the path is a separate
-`openvox_bootstrap` agent: a POSIX shell external agent with one hardcoded
-action that installs the `openvox-agent` package from parameters, and a
-status action, placed on the node outside Puppet (image, provisioning, or
-a small noarch package). It needs a second piece before `apply_prep` can
-finish: Choria's Ruby agents must appear after the install, shipped with
-the agent by packaging or installed by the node's first Puppet run.
-
-### What Needs Work: Apply Blocks
-
-Apply blocks compile a Puppet catalog on the controller and apply it on the
-target. Every step crosses the transport as a `run_task` call:
-
-1. `apply_prep` runs the `puppet_library` hook task on targets without a
-   Puppet agent, then the `apply_helpers::custom_facts` task with a plugin
-   tarball argument.
-2. `apply` runs the `apply_helpers::apply_catalog` task with the catalog and
-   the plugin tarball as arguments. `get_resources` runs
-   `apply_helpers::query_resources` the same way.
-
-The helper tasks ship with OpenBolt in `libexec`. The bolt_tasks agent only
-runs task files it downloads from the OpenVox/Puppet Server and verifies them
-against the SHA-256 that OpenBolt supplies, so the helpers must also be served
-by the server as the `apply_helpers` module with content identical to the
-installed OpenBolt version. Task arguments above the bolt_tasks input limit
-(the catalog and the plugin tarball) travel through the file_transfer agent,
-and the helpers read them from that file.
-
-Apply issues one batch per target because every target gets its own catalog,
-and the transport serializes RPC calls. At fleet scale the transport must
-broadcast the shared plugin tarball once, upload the catalogs per target, and
-run and poll the helper task as one group. Otherwise apply on 10,000 nodes
-serializes into hours.
-
-### Investigation Needed
-
-- How the `apply_helpers` module is published and versioned with OpenBolt
-  releases.
-- Whether the bolt_tasks agent needs the task metadata from the server in
-  addition to the implementation files.
-- Hiera lookups happen during catalog compilation on the controller. Confirm
-  in testing.
-- The `puppet_library` hook through bolt_tasks requires the
-  `openvox_bootstrap` module on the OpenVox/Puppet Server.
-- Confirm the Windows apply path fits within the PowerShell command length
-  once arguments move to files.
+Go agents are read-only or configure the server, and every Ruby agent needs
+the OpenVox agent's Ruby. So `apply_prep` cannot install the OpenVox agent over
+Choria. The transport lists the `puppet-agent` feature, which makes
+`apply_prep` skip the installation. A target without the openbolt_apply Choria
+agent fails with a message that names it and the OpenVox agent.
 
 ### Testing Strategy
 
-1. Simple apply block (single resource)
-2. Apply with Hiera data
-3. Apply with custom modules
-4. Plan with mixed steps (run_command + run_task + apply)
-5. Error handling in plans (catch_errors around Choria operations)
-6. Parallel execution within plans
+1. Agent specs in its repository: every action, the supervisor and its
+   deadline, and the jobs of other callers
+2. Transport unit tests with a stubbed RPC client: the route of the helper
+   tasks, the job files, status polling, output pages, and cleanup
+3. Container suite: facts, resources, and an apply block on 2 nodes, a node
+   without the agent, a run past `apply-timeout`, run-as, `cleanup` off, and a
+   catalog larger than `message-data-size`
 
 ---
 
@@ -561,6 +544,10 @@ serializes into hours.
 - Plan support in the Foreman integration, once the plugins gain plan
   execution after Phase 5.
 - A run of the file_transfer agent on a Windows Choria server.
+- A Choria agent that installs the OpenVox agent, if users need `apply_prep`
+  to do that: a POSIX shell external agent named `openvox_bootstrap` with one
+  hardcoded install action and a status action. It has to reach the node
+  outside Puppet, and Choria's Ruby agents have to follow the install.
 - A Choria broker setting for the NATS payload limit, which needs an
   upstream change. NATS allows up to 8MB, which would cut the chunk count
   up to eightfold, and the client library's one limit constant would follow
