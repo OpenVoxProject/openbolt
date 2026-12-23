@@ -219,7 +219,7 @@ batch_command(N targets, "hostname")
       shell_list(remaining)            # 1 RPC call: shell.list -> which are done?
       shell_statuses(completed)        # 1 RPC call per 200 targets: shell.statuses -> output
     kill_timed_out_processes(...)       # sequential shell.kill calls (only on timeout)
-    remove_job_dirs(pending)           # 1 RPC call per 40 targets: shell.run
+    remove_job_dirs(finished)          # 1 RPC call per 40 targets: shell.run
 ```
 
 Best-case total: 2 discovery + 1 start + 1 list + 1 statuses + 1 job directory
@@ -449,7 +449,7 @@ The `unwrap_bolt_tasks_stdout` method handles this:
 The shell polling loop is the heart of asynchronous command execution:
 
 **`wait_for_shell_results`** is the outer loop. It:
-1. Sleeps `POLL_INTERVAL` (1 second)
+1. Sleeps `POLL_INTERVAL_SECONDS` (1 second)
 2. Calls `shell_list` for one round of polling
 3. Calls `shell_statuses` for any targets that completed this round
 4. Tracks consecutive RPC failures (3 in a row = fail all remaining targets)
@@ -591,7 +591,7 @@ outcomes back:
 - **A logger**: the transport's own, so the library's debug and warn
   lines land in OpenBolt's log.
 - **Options** from the batch's first target (`file-transfer-timeout`,
-  `message-data-size`, `upload-batch-size`), each left to the library's
+  `message-data-size`, `upload-batch-size`), each with the transport's
   default when unset.
 
 An outcome per identity becomes a `Bolt::Result` per target, with the
@@ -636,7 +636,7 @@ concern.
 
 ### Fixed poll interval
 
-Polling uses a fixed 1-second interval (`POLL_INTERVAL`). Exponential backoff
+Polling uses a fixed 1-second interval (`POLL_INTERVAL_SECONDS`). Exponential backoff
 would add complexity without clear benefit. Each shell poll round makes 1
 `shell.list` call, plus 1 `shell.statuses` call per 200 targets that finished
 in that round. One second provides reasonable responsiveness without
@@ -809,13 +809,13 @@ run-on target. The single-target methods differ from a batch in 3 ways:
 - `download` puts the file into the destination itself. A batch gives each
   target a directory of its own under the destination.
 
-### O(N) identity filter setup
+### Direct addressing
 
-MCollective's `identity_filter` method uses array set union (`|`) per call,
-making N calls O(N^2). For 10,000 targets, this is millions of operations.
-The transport sets the identity filter array directly in O(N) and
-pre-populates `@discovered_agents` with the same list to bypass broadcast
-discovery.
+The transport passes the whole list of identities to
+`client.discover(nodes: ...)` in 1 call, which is O(N) and bypasses broadcast
+discovery. MCollective's `identity_filter` method takes 1 identity per call
+and builds a new list each time, so N calls are O(N^2). For 10,000 targets,
+this is millions of operations.
 
 ### Batched polling
 

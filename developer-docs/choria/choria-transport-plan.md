@@ -131,7 +131,7 @@ downloading from an OpenVox/Puppet Server:
 |--------|-------|----------|
 | `run` | Synchronous execution (infrastructure ops) | `stdout`, `stderr`, `exitcode` |
 | `start` | Start async command | `handle` (process identifier) |
-| `list` | List all managed processes on a node | Array of `{ id, ... }` |
+| `list` | List all managed processes on a node | Per-handle `status` |
 | `statuses` | Batch status of multiple handles | Per-handle `stdout`, `stderr`, `exitcode`, `status` |
 | `kill` | Kill background process | (acknowledgement) |
 
@@ -181,7 +181,7 @@ file server, not on Choria.
 
 - The Choria broker's NATS payload limit is 1 MiB and has no Choria
   configuration key. Every transfer is chunked, and the request envelope
-  (identity filter, federation headers) shares that budget with the data.
+  (federation headers) shares that budget with the data.
 - The client base64-encodes the action input, then base64-encodes the whole
   signed request again at the transport layer with line breaks that JSON
   escapes, so raw chunk bytes expand by over 80 percent on the wire.
@@ -338,12 +338,12 @@ them before running the agent.
 
 | Action | Purpose | Inputs | Outputs |
 |--------|---------|--------|---------|
-| `put` | Write one chunk under a temporary name beside the destination, verify and rename on the last | `destination`, `token`, `offset`, `data`, `final`, `sha256`, `mode` | `bytes`, `size`, `sha256` |
-| `abort` | Remove the temporary file of an upload that will not finish | `destination`, `token` | `removed` |
-| `get` | Read one chunk | `path`, `offset`, `max_bytes` | `data`, `bytes`, `size` |
-| `stat` | Describe a path | `path`, `checksum` | `exists`, `type`, `symlink`, `size`, `mode`, `mtime`, `sha256` |
-| `list` | List every entry under a directory | `path`, `max_bytes` | `entries` |
-| `mkdir` | Create a directory and missing parents | `path`, `mode` | none |
+| `put` | Write one chunk under a temporary name beside the destination, verify and rename on the last | `destination`, `token`, `offset`, `data`, `final`, `sha256`, `mode`, `run_as` | `bytes`, `size`, `sha256` |
+| `abort` | Remove the temporary file of an upload that will not finish | `destination`, `token`, `run_as` | `removed` |
+| `get` | Read one chunk | `path`, `offset`, `max_bytes`, `run_as` | `data`, `bytes`, `size` |
+| `stat` | Describe a path | `path`, `checksum`, `run_as` | `exists`, `type`, `symlink`, `size`, `mode`, `mtime`, `sha256` |
+| `list` | List every entry under a directory | `path`, `max_bytes`, `checksum`, `run_as` | `entries` |
+| `mkdir` | Create a directory and missing parents | `path`, `mode`, `run_as` | none |
 
 **Temporary names.** A file arrives on a node chunk by chunk under
 `.file_transfer-<token>` beside its destination, the token being sixteen
@@ -406,8 +406,8 @@ whole batch of chunk requests, so a slow link needs a longer wait or a
 smaller batch.
 
 **Task arguments and files.** The shell path does not use this agent. Its
-task files and stdin arguments travel inside shell commands and stay bounded
-by the shell agent's command limit, so each agent works on its own where a
+task files and arguments travel inside shell commands, in chunks that each
+fit the shell agent's command limit, so each agent works on its own where a
 deployment allows only one of them. The bolt_tasks path delivers OpenBolt's
 apply helper arguments with a plain upload in Phase 5.
 
@@ -420,15 +420,15 @@ node.
 ### Configuration
 
 The transport adds three options:
-- `file-transfer-timeout` (Integer, no default, minimum 1) - How long to
+- `file-transfer-timeout` (Integer, minimum 1) - How long to
   wait in seconds for targets to respond to a file transfer request.
   Default is 300, and the wait is never shorter than the agent's DDL
   timeout of 120 seconds.
-- `message-data-size` (Integer, no default, minimum 1) - The data one RPC
+- `message-data-size` (Integer, minimum 1) - The data one RPC
   call carries in kibibytes, the file content of a chunk and the biggest a
   directory listing may be. Default is 512, half the Choria broker's
   1 MiB message size limit, which has no setting.
-- `upload-batch-size` (Integer, no default, minimum 1) - Targets one chunk
+- `upload-batch-size` (Integer, minimum 1) - Targets one chunk
   request is published to at once. Default is 256, which keeps one
   batch's copies under 256 MiB on the controller at the broker's limit.
 
@@ -436,8 +436,7 @@ A download round asks the largest number of targets that keeps one round
 of replies under three quarters of the 64 MiB backlog the broker holds for
 the controller's connection before closing it, with no option to change it.
 
-The `tmpdir` option keeps its meaning only for the shell path without the
-file_transfer agent.
+The `tmpdir` option keeps its meaning only for the shell path.
 
 ### Testing Strategy
 
@@ -474,9 +473,9 @@ All OpenBolt plan features work with the Choria transport, including:
 
 With Phases 1+2+4, the following plan functions should work automatically
 because they delegate to the transport's public methods:
-- `run_command()` via transport.run_command
-- `run_script()` via transport.run_script
-- `run_task()` via transport.run_task
+- `run_command()` via transport.batch_command
+- `run_script()` via transport.batch_script
+- `run_task()` via transport.batch_task
 - `upload_file()` via transport.batch_upload
 - `download_file()` via transport.batch_download
 
