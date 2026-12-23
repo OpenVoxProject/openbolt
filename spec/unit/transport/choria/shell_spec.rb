@@ -2268,7 +2268,7 @@ describe Bolt::Transport::Choria do
         'The shell agent cannot always stop a command, so it may still be running.'
     end
 
-    # The job keeps running, and the clock passes the deadline after the second poll
+    # The job keeps running, and the clock passes the deadline before the second poll, which is the last round
     before(:each) do
       stub_agents([target], %w[rpcutil shell])
       record_shell_runs

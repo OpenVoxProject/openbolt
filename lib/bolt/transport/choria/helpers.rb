@@ -22,7 +22,7 @@ module Bolt
       #   { done: {target => output_hash}, rpc_failed: bool }
       #
       # @param targets [Array, Hash] Initial targets to poll (duped internally)
-      # @param timeout [Numeric] Maximum seconds before exiting
+      # @param timeout [Numeric] Seconds to poll. The first round that begins after them is the last.
       # @param context [String] Label for log and error messages
       # @return [Hash] with keys:
       #   - :completed [Hash{Target => Hash}] All finished target outputs, plus a poll
@@ -40,6 +40,11 @@ module Bolt
           poll_round += 1
           logger.debug { "Poll round #{poll_round}: #{target_count(remaining)} still pending" }
 
+          # The last round has to begin after the deadline. A round waits all of
+          # rpc-timeout for a node that does not answer, and if the poll ended
+          # with it, a job that finished during that wait and before the
+          # deadline would count as timed out.
+          last_round = Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
           round = yield(remaining)
 
           if round[:rpc_failed]
@@ -56,7 +61,7 @@ module Bolt
             remaining.delete(target)
           end
 
-          break if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+          break if last_round
         end
 
         if poll_failures >= RPC_FAILURE_RETRIES

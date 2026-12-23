@@ -315,6 +315,22 @@ describe 'Bolt::Transport::Choria helpers' do
       expect(result[:completed]).to be_empty
     end
 
+    it 'polls once more after a round that began before the deadline and ended after it' do
+      now = 0
+      allow(Process).to receive(:clock_gettime).and_call_original
+      allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { now }
+      round_starts = []
+
+      result = transport.poll_with_retries([target], 5, 'test') do
+        round_starts << now
+        now += 30
+        { rpc_failed: false, done: {} }
+      end
+
+      expect(round_starts).to eq([0, 30])
+      expect(result).to eq(completed: {}, remaining: [target])
+    end
+
     it 'works with Hash targets (shell handles)' do
       pending_handles = { target => { handle: 'abc-123' } }
       result = transport.poll_with_retries(pending_handles, 30, 'test') do |_remaining|
