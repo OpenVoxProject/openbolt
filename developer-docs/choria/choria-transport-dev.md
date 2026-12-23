@@ -92,6 +92,7 @@ gem, which provides `MCollective::RPC::Client`. Despite the MCollective name
 | `lib/bolt/transport/choria/client.rb` | MCollective client configuration, RPC client creation, `rpc_request` pipeline, and `prepare_targets`. One-time setup, NATS/TLS overrides. |
 | `lib/bolt/transport/choria/agent_discovery.rb` | Agent detection and OS discovery with per-target caching. |
 | `lib/bolt/transport/choria/helpers.rb` | Shared utilities: result builders, polling, and security validators. |
+| `lib/bolt/transport/choria/output_streamer.rb` | Prints the new output of the jobs of one poll when streaming is enabled. |
 | `lib/bolt/transport/choria/shell.rb` | Shell agent execution: commands, scripts, shell-path tasks. Batched polling architecture. |
 | `lib/bolt/transport/choria/bolt_tasks.rb` | bolt_tasks agent execution: download, async start, status polling, stdout unwrapping. |
 | `lib/bolt/transport/choria/file_transfer.rb` | upload and download through the file_transfer client library: targets to identities, options, outcomes to results, and the connection and logger the library calls back into. |
@@ -236,6 +237,9 @@ batch_command(N targets, "hostname")
 
 Best-case total: 2 discovery + 1 start + 1 list + 1 statuses + 1 job directory
 removal = **6 RPC calls**.
+
+With streaming enabled, the poll rounds of a command, a script, or a task
+through the shell agent differ (see [Streaming](#streaming)).
 
 ### run_task via bolt_tasks on N targets
 
@@ -535,11 +539,80 @@ The shell polling loop is the heart of asynchronous command execution:
    handle of its call, so smaller calls keep each reply small.
 2. Returns `{ target => output_hash }` with stdout, stderr, exitcode
 
+**`shell_stream_round`** can take the place of both in a round with streaming
+enabled (see [Streaming](#streaming)).
+
 The result of a command or script gets `merged_output` as stdout followed by
 stderr, since the agent returns the two separately.
 
 Output is fetched immediately when targets complete, not deferred to after the
 loop. This means completed targets have their results retrieved promptly.
+
+### Streaming
+
+With the `stream` option or the `--stream` flag, the transport prints the output
+of a job to the console, each line with its target and stream. `OutputStreamer`
+does this for every route, through the functions of `Bolt::Logger` that the Bash
+and PowerShell shells call. Each poll has its own streamer. A reply contains all
+the output of a job so far, so the streamer keeps the text that it has printed
+of each stream of each target and prints only what is new.
+
+When a route prints depends on what the replies of its poll contain:
+
+| Route | While a job runs | When the job has ended |
+|-------|------------------|------------------------|
+| Shell agent, up to 48 running jobs | The new lines of each round | The rest |
+| Shell agent, more than 48 running jobs, or after live output stopped | Nothing | What is not printed yet |
+| bolt_tasks agent | The new lines of each round | The rest, or a JSON object |
+| openbolt_apply agent | Nothing | All output, once every run of the batch has ended |
+
+- **Complete lines:** A round cuts the output at any point, so an unfinished
+  last line is printed when a later round completes it, when the job ends, when
+  the job times out, or when the poll fails for its target before the job has
+  ended. The Bash shell prints what the pipe delivers and can split a line.
+- **More than 48 running jobs:** A poll that starts with more jobs logs the
+  `choria_stream_live_limit` warning.
+- **Order:** In each round, the stdout of a target comes before its stderr,
+  since the agents return the two separately.
+- **Only the job:** The transport's own commands, such as the ones that stage a
+  script, print nothing.
+- **JSON objects of the bolt_tasks agent:** The agent returns text as
+  `{"_output": text}`, and a JSON object as that object once it is complete. So
+  stdout that starts with `{` is printed once, when the task has completed.
+
+**Calls:** Streaming adds no call to a round. While at most 48 jobs of the poll
+run, `shell_stream_round` makes 1 `shell.statuses` call in place of the
+`shell.list` call. The reply of a finished job contains its output, so no other
+call fetches it. While more jobs run, the rounds are the ones without streaming.
+The calls of the bolt_tasks and openbolt_apply routes are the same with and
+without streaming.
+
+**Load on the broker:** Every node answers a `shell.statuses` call with the
+whole output of its job so far, and with an entry for each handle in the call.
+2 limits bound the load of these replies:
+
+- A stream round asks at most 48 nodes (`LARGE_REPLY_BATCH_SIZE`). A reply is at
+  most 1 MiB, and 48 of them stay within 3/4 of the 64 MiB that the broker
+  buffers for the client's connection. Past that, the broker stalls the senders.
+  The openbolt_apply route fetches output from as many nodes at a time.
+- Live output stops when the stdout and stderr in the replies of 1 round add up
+  to more than 4 MiB (`STREAM_ROUND_MAX_BYTES`), since each round fetches all
+  of it again.
+
+**Results:** Streaming must never cause a failure, so a stream round fails no
+target. Live output also stops when the request of a round fails, and when a
+target does not answer it with its output. A reply does not arrive when the
+output makes it larger than the broker's 1 MiB limit, and the shell agent
+answers with an error while the output ends inside a multibyte character.
+
+When live output stops, the transport logs 1 warning with the reason. The poll
+goes on with `shell.list`, so a target fails only when that call fails for it as
+well. The rest of the output is printed as each job ends, from the call that
+fetches it for the result.
+
+The [last round](#last-poll-round) always uses `shell.list`, since no round
+follows that could take over from it. No call fetches the output of a job that
+times out, so what the job printed after the last stream round is not shown.
 
 ### rpc_request
 
@@ -704,10 +777,10 @@ concern.
 ### Fixed poll interval
 
 Polling uses a fixed 1-second interval (`POLL_INTERVAL_SECONDS`). Exponential backoff
-would add complexity without clear benefit. Each shell poll round makes 1
-`shell.list` call, plus 1 `shell.statuses` call per 200 targets that finished
-in that round. One second provides reasonable responsiveness without
-excessive polling.
+would add complexity without clear benefit. Without streaming, each shell poll
+round makes 1 `shell.list` call, plus 1 `shell.statuses` call per 200 targets
+that finished in that round. One second provides reasonable responsiveness
+without excessive polling.
 
 ### Deterministic agent selection
 
@@ -857,11 +930,20 @@ password.
 All polling loops (`wait_for_shell_results`, `poll_task_status`, and
 `Collector#collect`) track consecutive RPC failures. Three failures in a row
 triggers a fail-all for remaining targets with `bolt/choria-poll-failed`. This
-prevents infinite retry loops when the NATS broker goes down mid-operation.
+prevents infinite retry loops when the NATS broker goes down mid-operation. A
+failed [stream round](#streaming) does not count, since `shell.list` takes over
+from it.
 
 An apply can run for an hour, so the apply route fails a single target only
 after 3 rounds in a row without a usable reply. The other 2 loops fail a
 target at its first error.
+
+### Last poll round
+
+The last round of a poll begins after the timeout. A round waits all of
+`rpc-timeout` for a node that does not answer. If the poll ended with a round
+that began before the timeout, a job that finished during that wait would count
+as timed out.
 
 ## Scalability
 
@@ -898,9 +980,9 @@ this is millions of operations.
 
 Shell polling uses one `shell.list` call per poll round, regardless of target
 count, plus one `shell.statuses` call per 200 targets that finished in it.
-bolt_tasks polling uses one `task_status` call per round with a shared
-task_id. The apply route uses one `openbolt_apply.status` call per round with
-a shared job ID.
+[Streaming](#streaming) adds no call. bolt_tasks polling uses one
+`task_status` call per round with a shared task_id. The apply route uses one
+`openbolt_apply.status` call per round with a shared job ID.
 
 ### OpenBolt concurrency vs. Choria concurrency
 
@@ -974,8 +1056,9 @@ targets.
 | `spec/unit/transport/choria/client_spec.rb` | Client config, RPC client creation, RPC pipeline, and prepare_targets |
 | `spec/unit/transport/choria/agent_discovery_spec.rb` | Agent detection, caching, version checks |
 | `spec/unit/transport/choria/helpers_spec.rb` | Result builders, polling, and security validators |
-| `spec/unit/transport/choria/shell_spec.rb` | Shell execution, polling, uploads, cleanup |
-| `spec/unit/transport/choria/bolt_tasks_spec.rb` | bolt_tasks execution, polling, stdout unwrapping |
+| `spec/unit/transport/choria/shell_spec.rb` | Shell execution, polling, streaming, uploads, cleanup |
+| `spec/unit/transport/choria/bolt_tasks_spec.rb` | bolt_tasks execution, polling, streaming, stdout unwrapping |
+| `spec/unit/transport/choria/output_streamer_spec.rb` | Streamed output that replaces earlier output while a job runs, and an unfinished last line |
 | `spec/unit/transport/choria/file_transfer_spec.rb` | The adapter over the file_transfer client library against a stand-in for it: options, identities, outcomes to results, the connection and logger, the missing library |
 | `spec/unit/transport/choria/apply/run_spec.rb` | The job of a helper from the uploads to the cleanup, refused targets, run-as, options without effect |
 | `spec/unit/transport/choria/apply/arguments_spec.rb` | The plugin tarball and the arguments JSON of each group of targets |

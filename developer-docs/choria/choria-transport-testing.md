@@ -951,6 +951,7 @@ Add `--log-level debug` to any OpenBolt command to see detailed transport traces
 - `Started command on <host>, handle: ...` (shell agent start)
 - `Poll round N: M targets still pending` (poll loop progress)
 - `shell.list on <host>: handle ... status: stopped` (per-target poll result)
+- `Handle ... on <host> has the status running in the shell.statuses reply` (per-target poll result with `--stream`)
 - `Fetching shell.statuses for N targets` (batched output fetch)
 - `Uploading N bytes to <path> on M targets` (inline shell upload of a task file)
 - `Each message contains up to B bytes of data` (message sizing, 512 KiB unless set)
