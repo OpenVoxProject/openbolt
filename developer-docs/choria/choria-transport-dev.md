@@ -986,7 +986,7 @@ targets.
 | `spec/unit/config/transport/choria_spec.rb` | Config options, defaults, validation |
 | `spec/lib/bolt_spec/choria.rb` | Shared test helpers, config file writer, stub helpers |
 | `spec/lib/bolt_spec/choria_file_transfer.rb` | The stand-in for the file_transfer client library, which the test suite does not have, with scripted outcomes |
-| `spec/integration/transport/choria_spec.rb` | The container suite: the shared transport examples plus the agent, batch, cleanup, timeout, file transfer, bolt_tasks, and apply cases, against real nodes |
+| `spec/integration/transport/choria_spec.rb` | The container suite: the shared transport and streaming examples plus the agent, batch, cleanup, timeout, streaming, file transfer, bolt_tasks, and apply cases, against real nodes |
 | `spec/Dockerfile.choria`, `spec/docker-compose.choria.yml`, `spec/fixtures/choria/` | The Choria broker and node containers, built the way the testing guide sets up a cluster, and the OpenVox server the bolt_tasks agent downloads tasks from |
 
 ### Mocking pattern
@@ -1046,15 +1046,16 @@ where the bolt_tasks agent downloads task files from. The host connects as
 `spec/fixtures/choria/modules` and with certificates it signs with the fixture
 CA into `spec/fixtures/choria/ssl`. Git ignores both directories.
 
-The suite runs the shared transport examples, then its own examples: a script's
-environment variables, a script of several upload commands, the `interpreters`
-and `host` options, a node without the agents, run-as, batches, `connected?`,
-`cleanup`, the shell job directories, the command and task timeouts, file
-transfers, tasks through the bolt_tasks agent, and apply blocks, facts, and
-resources through the openbolt_apply agent. It covers Linux nodes. The shared
-examples write their tasks to temporary files, which the server does not have,
-so they run with `task-agent` set to `shell`. The bolt_tasks examples run tasks
-from `spec/fixtures/modules`, and the apply examples run plans from
+The suite runs the shared transport and streaming examples and its own examples:
+a script's environment variables, a script of several upload commands, the
+`interpreters` and `host` options, a node without the agents, run-as, batches,
+`connected?`, `cleanup`, the shell job directories, the command and task
+timeouts, streaming, file transfers, tasks through the bolt_tasks agent, and
+apply blocks, facts, and resources through the openbolt_apply agent. It covers
+Linux nodes. The shared transport examples write their tasks to temporary files,
+which the server does not have, so they run with `task-agent` set to `shell`.
+The bolt_tasks examples and the shared streaming examples run tasks from
+`spec/fixtures/modules`, and the apply examples run plans from
 `spec/fixtures/choria/apply`.
 
 ```bash

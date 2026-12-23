@@ -14,6 +14,7 @@ require 'digest'
 require 'securerandom'
 require 'tmpdir'
 
+require 'shared_examples/streaming_output'
 require 'shared_examples/transport'
 
 # Runs against the containers acceptance:choria:up starts. choria_node1 and choria_node2 have the
@@ -72,6 +73,11 @@ describe Bolt::Transport::Choria do
   def missing_agent_error(agent, hint = nil)
     { 'kind' => 'bolt/choria-agent-not-available',
       'msg' => ["The '#{agent}' agent is not available on choria://choria_node3.", hint].compact.join(' ') }
+  end
+
+  # Returns the list that gets every text that streaming prints
+  def record_streamed_output
+    [].tap { |printed| allow(Bolt::Logger.logger(:stream)).to receive(:warn) { |text| printed << text } }
   end
 
   include_examples 'transport api'
@@ -347,6 +353,57 @@ describe Bolt::Transport::Choria do
     end
   end
 
+  describe 'streaming output over Choria' do
+    let(:uri) { 'choria://choria_node1' }
+    let(:whoami) { 'whoami' }
+    let(:user) { 'root' }
+    let(:err_cmd) { "echo 'error' 1>&2" }
+    # Nothing asks for a password, since the agents run as root
+    let(:pw) { 'unused' }
+    # Only task run accepts --choria-task-agent, so the task of these examples runs through the bolt_tasks agent, whose
+    # first download waits for the server to load its environment
+    let(:config_flags) do
+      transport_config.except('task-agent').merge('rpc-timeout' => 60).flat_map { |option, value| ["--choria-#{option}", value.to_s] }
+    end
+
+    include_examples 'streaming output'
+  end
+
+  context 'with streaming enabled' do
+    before { Bolt::Logger.stream = true }
+
+    it 'prints the lines of a task through the shell agent' do
+      printed = record_streamed_output
+      with_task_containing('tasks_test', "#!/bin/sh\nprintf 'In like a lion\\nOut like a lamb\\n'", 'environment', '.sh') do |task|
+        expect(runner.batch_task([target], task, {})).to all(be_ok)
+      end
+
+      expect(printed).to eq(["[choria://choria_node1] out: In like a lion\n[choria://choria_node1] out: Out like a lamb"])
+    end
+
+    it 'prints the output of a command that runs as another user' do
+      printed = record_streamed_output
+
+      expect(runner.batch_command([target], 'whoami', run_as: 'nobody')).to all(be_ok)
+      expect(printed).to include('[choria://choria_node1] out: nobody')
+    end
+
+    it 'prints the output of each node with the name of its own target' do
+      printed = record_streamed_output
+
+      expect(runner.batch_command([target, second_target], 'cat /etc/hostname')).to all(be_ok)
+      expect(printed).to contain_exactly('[choria://choria_node1] out: choria_node1', '[choria://choria_node2] out: choria_node2')
+    end
+
+    it 'prints a line while the command still runs' do
+      events = record_streamed_output
+      results = runner.batch_command([target], 'echo one; sleep 3; echo two') { |event| events << event[:type] }
+
+      expect(results).to all(be_ok)
+      expect(events).to eq([:node_start, '[choria://choria_node1] out: one', '[choria://choria_node1] out: two', :node_result])
+    end
+  end
+
   context 'with the file_transfer agent' do
     let(:remote_dir) { "/tmp/choria-transfer-#{SecureRandom.hex(4)}" }
 
@@ -542,6 +599,14 @@ describe Bolt::Transport::Choria do
                                            'details' => { 'exit_code' => 1 })
     end
 
+    it 'prints a JSON object that a task returns with streaming enabled' do
+      Bolt::Logger.stream = true
+      printed = record_streamed_output
+
+      expect(runner.batch_task([target], pal.get_task('sample::stdin'), { 'message' => 'hello' })).to all(be_ok)
+      expect(printed).to eq(['[choria://choria_node1] out: {"message":"hello"}'])
+    end
+
     it 'fails a task that the server does not have' do
       with_task_containing('tasks_test', "#!/bin/sh\necho hello", 'stdin', '.sh') do |task|
         result = runner.batch_task([target], task, {}).first
@@ -599,12 +664,12 @@ describe Bolt::Transport::Choria do
 
     # Runs a plan of the choria_apply fixture module through the CLI, with the Choria config above
     # and the changes in config
-    def run_apply_plan(plan, targets, params: {}, config: {})
+    def run_apply_plan(plan, targets, params: {}, config: {}, flags: [])
       project_config = { 'modulepath' => [fixtures_path('choria', 'apply')] }
       project_inventory = { 'config' => { 'choria' => transport_config.merge(config) } }
       with_project(config: project_config, inventory: project_inventory) do |project|
         run_cli_json(['plan', 'run', "choria_apply::#{plan}", '--targets', targets.map(&:name).join(','),
-                      '--params', JSON.generate(params)], project: project)
+                      '--params', JSON.generate(params), *flags], project: project)
       end
     end
 
@@ -673,6 +738,18 @@ describe Bolt::Transport::Choria do
         expect(runner.batch_command([target, second_target], "cat #{path}").map { |result| result['stdout'] })
           .to eq(["applied\n"] * 2)
         expect([target, second_target].map { |node| job_directories(node) }).to eq(jobs_before)
+      end
+
+      it 'prints the report of each node with streaming enabled' do
+        printed = record_streamed_output
+        results = run_apply_plan('file', [target, second_target], params: { 'path' => path, 'content' => "applied\n" }, flags: ['--stream'])
+
+        expect(results).to all(include('status' => 'success'))
+        reports = printed.grep(/\] out: /).to_h do |text|
+          prefix = text[/\A.*?\] out: /]
+          [prefix, JSON.parse(text.lines.map { |line| line.delete_prefix(prefix) }.join)]
+        end
+        expect(reports).to eq(results.to_h { |result| ["[#{result['target']}] out: ", result['value']['report']] })
       end
 
       it 'applies the file as root when run-as names another user' do
