@@ -25,10 +25,11 @@ module Bolt
       # limit at a few thousand targets.
       SHELL_STATUSES_BATCH_SIZE = 200
 
-      # Bytes of file content per upload command. The shell DDL caps a
-      # command at 10,240 characters and the content goes in as base64. On
-      # Windows the PowerShell wrapper then encodes the whole command as
-      # UTF-16LE base64 again, so its chunks are smaller.
+      # Bytes of file content per upload command, for a file that does not
+      # fit in 1 command. The shell DDL caps a command at 10,240 characters
+      # and the content goes in as base64. On Windows the PowerShell wrapper
+      # then encodes the whole command as UTF-16LE base64 again, so its
+      # chunks are smaller.
       POSIX_UPLOAD_CHUNK_BYTES = 6_000
       WINDOWS_UPLOAD_CHUNK_BYTES = 2_000
 
@@ -563,6 +564,14 @@ module Bolt
       def upload_file_content(targets, content, destination)
         logger.debug { "Uploading #{content.bytesize} bytes to #{destination} on #{target_count(targets)}" }
         chunk_size = windows_target?(targets.first) ? WINDOWS_UPLOAD_CHUNK_BYTES : POSIX_UPLOAD_CHUNK_BYTES
+        # A file whose whole upload command fits the shell agent's limit goes
+        # in 1 request. The chunk sizes leave room for a long path, which most
+        # files do not need.
+        limit = ddl_input_limit('shell', 'run', :command)
+        if content.bytesize.between?(chunk_size + 1, limit)
+          whole = upload_file_command(targets.first, Base64.strict_encode64(content), destination)
+          chunk_size = content.bytesize if shell_agent_command(targets.first, whole).length <= limit
+        end
         chunks = (0...content.bytesize).step(chunk_size).map { |offset| content.byteslice(offset, chunk_size) }
         chunks = [''] if chunks.empty?
 

@@ -1820,6 +1820,8 @@ describe Bolt::Transport::Choria do
       before(:each) do
         stub_const('Bolt::Transport::Choria::POSIX_UPLOAD_CHUNK_BYTES', 4)
         stub_const('Bolt::Transport::Choria::WINDOWS_UPLOAD_CHUNK_BYTES', 4)
+        # With the real limit, content this small would go in 1 request
+        allow(transport).to receive(:ddl_input_limit).with('shell', 'run', :command).and_return(20)
       end
 
       it 'uploads it in pieces that rebuild the whole file' do
@@ -1871,6 +1873,59 @@ describe Bolt::Transport::Choria do
                                 "$bytes = [Convert]::FromBase64String('ZWY='); $stream = [IO.File]::Open('C:\\temp\\file', 'Append', 'Write'); " \
                                 'try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Close() }'
                               ])
+      end
+    end
+
+    context 'with a script larger than 1 chunk' do
+      include_context 'choria script file stubs'
+
+      let(:script_path) { '/tmp/test_script.rb' }
+      let(:windows_path) { 'C:\Windows\Temp\bolt-choria-test-uuid\test_script.rb' }
+      let(:posix_path) { '/tmp/bolt-choria-test-uuid/test_script.rb' }
+
+      before(:each) do
+        stub_shell_start
+        stub_shell_list
+        stub_shell_status
+      end
+
+      # Runs a script with the content and returns the shell.run commands.
+      # The first one makes the tmpdir, and the second one starts the upload.
+      def script_commands(content)
+        allow(File).to receive(:binread).with(script_path).and_return(content)
+        runs = record_shell_runs
+        transport.batch_script([target], script_path, [], {}, [])
+        runs.map(&:first)
+      end
+
+      it 'sends 2,500 bytes to a Windows target in 1 request, since the whole command fits the limit' do
+        stub_agents(target, %w[rpcutil shell], os_family: 'windows')
+        content = 'x' * 2_500
+
+        commands = script_commands(content)
+
+        expect(uploaded_files([commands[1]])).to eq(windows_path => content)
+        expect(uploaded_files(commands)[windows_path]).to eq(content)
+      end
+
+      it 'sends 3,500 bytes to a Windows target in chunks, since the whole command, encoded for powershell.exe, is over the limit' do
+        stub_agents(target, %w[rpcutil shell], os_family: 'windows')
+        content = 'x' * 3_500
+
+        commands = script_commands(content)
+
+        expect(uploaded_files([commands[1]])).to eq(windows_path => content[0, described_class::WINDOWS_UPLOAD_CHUNK_BYTES])
+        expect(uploaded_files(commands)[windows_path]).to eq(content)
+      end
+
+      it 'sends 7,000 bytes to a POSIX target in 1 request, since the whole command fits the limit' do
+        stub_agents(target, %w[rpcutil shell])
+        content = 'x' * 7_000
+
+        commands = script_commands(content)
+
+        expect(uploaded_files([commands[1]])).to eq(posix_path => content)
+        expect(uploaded_files(commands)[posix_path]).to eq(content)
       end
     end
   end

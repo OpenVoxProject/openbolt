@@ -98,7 +98,7 @@ describe Bolt::Transport::Choria do
   end
 
   it 'runs a script that takes several upload commands, with its content intact' do
-    # The padding takes the script past the 6,000 bytes that fit in 1 upload command
+    # The padding takes the script past what fits in 1 upload command
     padding = "# a line that pads the script\n" * 700
     script = "#!/bin/sh\n#{padding}sha256sum \"$0\"\n"
     with_tempfile_containing('script', script, '.sh') do |file|

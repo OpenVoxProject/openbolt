@@ -788,9 +788,10 @@ targets.
   serialized RPC calls with every distinct set of values.
 - **Shell uploads in chunks:** `upload_file_content` embeds base64 file
   content in `shell.run` commands, and the shell agent DDL caps `command` at
-  10,240 characters. So each call contains 6,000 bytes of raw content on POSIX
-  targets and 2,000 on Windows, where the PowerShell wrapper re-encodes the
-  command as UTF-16 base64, and a larger file takes 1 call per chunk.
+  10,240 characters. A file whose whole upload command fits that limit takes
+  1 call. Any other file takes 1 call per chunk of 6,000 bytes of raw content
+  on POSIX targets and 2,000 on Windows, where the PowerShell wrapper
+  re-encodes the command as UTF-16 base64.
   `run_command` sends its command and env vars in `shell.start`, so the limit
   still bounds them. The transport measures the command as the agent receives
   it (`shell_agent_command`), which on Windows is the `powershell.exe` call
