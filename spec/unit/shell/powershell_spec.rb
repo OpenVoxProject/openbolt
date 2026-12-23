@@ -140,4 +140,46 @@ describe Bolt::Shell::Powershell do
       expect(shell.validate_extensions(ext)).to be_nil
     end
   end
+
+  context "with a file that is not a .ps1 file" do
+    let(:programs) { [] }
+
+    before :each do
+      allow(shell).to receive(:make_tmpdir).and_return('C:\temp\abc')
+      allow(connection).to receive(:max_command_length).and_return(nil)
+      allow(connection).to receive(:upload_file)
+      # Collects the part of each command that starts a program
+      allow(connection).to receive(:execute) do |command|
+        programs.concat(command.scan(/& '.*'/))
+        mock_result
+      end
+    end
+
+    describe "#run_script" do
+      it "uses the whole interpreter array each time and leaves the option as it was" do
+        inventory.set_config(target, %w[winrm interpreters], '.rb' => %w[ruby.exe -r mylib])
+        2.times { shell.run_script('/path/to/script.rb', [], script_interpreter: true) }
+
+        expect(programs).to eq(["& 'ruby.exe' '-r' 'mylib' 'C:\\temp\\abc\\script.rb'"] * 2)
+        expect(target.options['interpreters']).to eq('.rb' => %w[ruby.exe -r mylib])
+      end
+
+      it "passes arguments that are not strings as strings" do
+        shell.run_script('/path/to/script.rb', [5, true])
+
+        expect(programs.first).to end_with(" '5' 'true'")
+      end
+    end
+
+    describe "#run_task" do
+      it "uses the whole interpreter array each time and leaves the option as it was" do
+        inventory.set_config(target, %w[winrm interpreters], '.rb' => %w[ruby.exe -r mylib])
+        task = Bolt::Task.new('sample', {}, [{ 'name' => 'task.rb', 'path' => '/path/to/task.rb' }])
+        2.times { shell.run_task(task, {}) }
+
+        expect(programs).to eq(["& 'ruby.exe' '-r' 'mylib' 'C:\\temp\\abc\\task.rb'"] * 2)
+        expect(target.options['interpreters']).to eq('.rb' => %w[ruby.exe -r mylib])
+      end
+    end
+  end
 end
