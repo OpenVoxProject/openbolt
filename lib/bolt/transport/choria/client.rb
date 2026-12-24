@@ -59,7 +59,9 @@ module Bolt
 
             begin
               config.loadconfig(config_file)
-            rescue StandardError => e
+            # loadconfig raises a LoadError when the config names a connector
+            # or a security provider that the gem does not contain.
+            rescue StandardError, LoadError => e
               @config_error = Bolt::Error.new(
                 "Choria client configuration failed: #{e.class}: #{e.message}",
                 'bolt/choria-config-failed'
