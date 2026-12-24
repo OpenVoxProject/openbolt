@@ -440,6 +440,58 @@ jobs:
         if: always()
         run: bundle exec rake acceptance:choria:down
 
+  choria_transport_windows:
+    needs:
+      - rubocop_and_matrix
+    name: Choria Transport Windows
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ${{ fromJSON(needs.rubocop_and_matrix.outputs.ruby) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+      - name: Restore choria.exe
+        id: choria
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: spec/fixtures/choria/windows/choria.exe
+          key: ${{ runner.os }}-choria-${{ hashFiles('rakelib/acceptance.rake') }}
+      # Go only builds choria.exe, which a cache hit has already restored
+      - name: Setup Go
+        if: steps.choria.outputs.cache-hit != 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26'
+          cache: false
+      # Choria's clients retry a failed connection without a limit, so the 2 steps that use them have one.
+      # A step that reaches its limit fails, and the log step still runs.
+      - name: Set up the Choria node
+        timeout-minutes: 30
+        run: bundle exec rake acceptance:choria:windows:up
+      # The last step removes choria.exe, so actions/cache would find nothing to save after the job
+      - name: Save choria.exe
+        if: always() && steps.choria.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: spec/fixtures/choria/windows/choria.exe
+          key: ${{ steps.choria.outputs.cache-primary-key }}
+      - name: Run tests
+        timeout-minutes: 40
+        run: bundle exec rake ci:choria_windows_transport
+      - name: Show the logs of the broker and the server
+        if: failure()
+        run: bundle exec rake acceptance:choria:windows:logs
+      - name: Remove the Choria node
+        if: always()
+        run: bundle exec rake acceptance:choria:windows:down
+
   pcp_transport:
     needs:
       - rubocop_and_matrix
@@ -539,6 +591,7 @@ jobs:
       - ssh_transport
       - docker_transport
       - choria_transport
+      - choria_transport_windows
       - pcp_transport
       - integration_linux
       - modules_ci
