@@ -18,6 +18,7 @@
 /spec/tmp/
 /spec/fixtures/choria/ssl/
 /spec/fixtures/choria/modules/
+/spec/fixtures/choria/windows/
 
 ## Documentation cache and generated files:
 .yardoc/
