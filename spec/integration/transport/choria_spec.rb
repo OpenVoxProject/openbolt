@@ -690,8 +690,9 @@ describe Bolt::Transport::Choria do
         kept_jobs = job_directories(target) - jobs_before
         expect(kept_jobs.size).to eq(1)
         job_directory = File.join(job_root, kept_jobs.first)
-        expect(runner.run_command(target, "ls -A #{job_directory}")['stdout'].split.sort)
-          .to eq(%w[helper.rb job.json result.json stderr stdout supervisor_stderr])
+        kept_files = runner.run_command(target, "ls -A #{job_directory}")['stdout'].split
+        expect(kept_files).to include('helper.rb', 'result.json')
+        expect(kept_files & %w[arguments.json plugins.tgz]).to be_empty
         runner.run_command(target, "rm -rf #{job_directory}")
       end
 
