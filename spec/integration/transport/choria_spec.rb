@@ -168,9 +168,25 @@ describe Bolt::Transport::Choria do
   end
 
   context 'with run_as' do
-    it 'fails a command for a user other than root' do
+    it 'runs a command as a user other than root through sudo' do
       result = runner.batch_command([target], 'whoami', run_as: 'nobody').first
-      expect(result.error_hash).to include(run_as_error(target, 'nobody'))
+      expect(result['stdout']).to eq("nobody\n")
+    end
+
+    it 'runs a script as the user from a tmpdir that the user owns and that the run removes' do
+      with_tempfile_containing('script', "#!/bin/sh\nid -un\nstat -c %U \"$0\"\necho \"$0\"\n", '.sh') do |file|
+        result = runner.batch_script([target], file.path, [], run_as: 'nobody').first
+        user, owner, script = result['stdout'].lines(chomp: true)
+        expect([user, owner]).to eq(%w[nobody nobody])
+        expect(runner.run_command(target, "test -e #{File.dirname(script)}")['exit_code']).to eq(1)
+      end
+    end
+
+    it 'runs a task through the shell agent as the user' do
+      with_task_containing('tasks_test', "#!/bin/sh\nid -un", 'environment', '.sh') do |task|
+        result = runner.batch_task([target], task, {}, run_as: 'nobody').first
+        expect(result.message).to eq("nobody\n")
+      end
     end
 
     it 'runs a command for root' do
@@ -305,7 +321,8 @@ describe Bolt::Transport::Choria do
 
       result = runner.batch_command([target], "sleep 10; touch #{marker}").first
       expect(result.error_hash).to include('kind' => 'bolt/choria-command-timeout',
-                                           'msg' => 'Command timed out after 2 seconds on choria://choria_node1')
+                                           'msg' => 'Command timed out after 2 seconds on choria://choria_node1. ' \
+                                                    'The shell agent cannot always stop a command, so it may still be running.')
       # The command started at least 2 seconds ago, so one that is still running creates the marker within 8 seconds
       sleep(10)
       expect(runner.run_command(target, "test -e #{marker}")['exit_code']).to eq(1)
@@ -321,7 +338,8 @@ describe Bolt::Transport::Choria do
       with_task_containing('tasks_test', "#!/bin/sh\nsleep 10\ntouch #{marker}", 'environment', '.sh') do |task|
         result = runner.batch_task([target], task, {}).first
         expect(result.error_hash).to include('kind' => 'bolt/choria-command-timeout',
-                                             'msg' => 'Command timed out after 2 seconds on choria://choria_node1')
+                                             'msg' => 'Command timed out after 2 seconds on choria://choria_node1. ' \
+                                                      'The shell agent cannot always stop a command, so it may still be running.')
       end
       # The task started at least 2 seconds ago, so one that is still running creates the marker within 8 seconds
       sleep(10)
@@ -431,6 +449,40 @@ describe Bolt::Transport::Choria do
           expect(File.read(File.join(result['path'], 'top.txt'))).to eq("#{host}\n")
           expect(File.read(File.join(result['path'], 'sub', 'inner.txt'))).to eq("inner\n")
         end
+      end
+    end
+
+    it 'uploads as the run-as user into a directory that the user owns, who then owns the file' do
+      expect(runner.run_command(target, "chown nobody #{remote_dir}")).to be_ok
+      destination = File.join(remote_dir, 'upload')
+
+      with_tempfile_containing('upload', 'content') do |file|
+        expect(runner.batch_upload([target], file.path, destination, run_as: 'nobody')).to all(be_ok)
+      end
+      expect(runner.run_command(target, "stat -c %U #{destination}")['stdout']).to eq("nobody\n")
+    end
+
+    it 'downloads as the run-as user a file that only the user may read' do
+      source = File.join(remote_dir, 'secret')
+      expect(runner.run_command(target, "echo secret > #{source} && chown nobody #{source} && chmod 400 #{source}")).to be_ok
+
+      Dir.mktmpdir do |destination|
+        result = runner.batch_download([target], source, destination, run_as: 'nobody').first
+
+        expect(result).to be_ok
+        expect(File.read(result['path'])).to eq("secret\n")
+      end
+    end
+
+    it 'fails a download as the run-as user of a file that only root may read, and writes nothing' do
+      source = File.join(remote_dir, 'root-only')
+      expect(runner.run_command(target, "echo secret > #{source} && chmod 600 #{source}")).to be_ok
+
+      Dir.mktmpdir do |destination|
+        result = runner.batch_download([target], source, destination, run_as: 'nobody').first
+
+        expect(result.error_hash).to include('kind' => 'bolt/choria-file-transfer-failed', 'msg' => /Permission denied/)
+        expect(Dir.children(destination)).to be_empty
       end
     end
   end
@@ -621,6 +673,13 @@ describe Bolt::Transport::Choria do
         expect(runner.batch_command([target, second_target], "cat #{path}").map { |result| result['stdout'] })
           .to eq(["applied\n"] * 2)
         expect([target, second_target].map { |node| job_directories(node) }).to eq(jobs_before)
+      end
+
+      it 'applies the file as root when run-as names another user' do
+        results = run_apply_plan('file', [target], params: { 'path' => path, 'content' => "applied\n" }, config: { 'run-as' => 'nobody' })
+
+        expect(results).to contain_exactly(include('status' => 'success'))
+        expect(runner.run_command(target, "stat -c %U #{path}")['stdout']).to eq("root\n")
       end
 
       it 'keeps the job directory of a completed run without its arguments and plugins when cleanup is off' do

@@ -42,12 +42,12 @@ describe Bolt::Transport::Choria do
       expect(transport.has_agent?(target, 'shell')).to be false
     end
 
-    it 'excludes a file_transfer agent below 1.0.0 and keeps one at it' do
+    it 'excludes a file_transfer agent below 1.1.0, which cannot run a transfer as another user, and keeps one at it' do
       result = make_rpc_result(sender: target, data: {
-                                 agents: [{ 'agent' => 'file_transfer', 'version' => '0.9.0' }]
+                                 agents: [{ 'agent' => 'file_transfer', 'version' => '1.0.0' }]
                                })
       result2 = make_rpc_result(sender: target2, data: {
-                                  agents: [{ 'agent' => 'file_transfer', 'version' => '1.0.0' }]
+                                  agents: [{ 'agent' => 'file_transfer', 'version' => '1.1.0' }]
                                 })
 
       fact_results = [make_rpc_result(sender: target, data: { value: 'RedHat' }),

@@ -46,6 +46,39 @@ module Bolt
           'Set-Acl -LiteralPath $dir -AclObject $acl'
       end
 
+      # Build the command that makes the user the owner of a tmpdir and
+      # everything in it, so that a command that runs as the user can read,
+      # run, and remove its files. The group stays, unlike with the Bash
+      # shell, since the tmpdir is open to its owner only and the run
+      # removes it. Raises for a path that is not a tmpdir that the transport
+      # built for the target.
+      #
+      # @param target [Bolt::Target] Target whose tmpdir config decides the path it accepts
+      # @param user [String] The user to give the tmpdir to
+      # @param tmpdir [String] Absolute path to the tmpdir on a POSIX node
+      # @return [String] Shell command
+      def chown_tmpdir_command(target, user, tmpdir)
+        unless transport_tmpdir?(target, tmpdir)
+          raise Bolt::Error.new(
+            "Refusing to change the owner of #{tmpdir.inspect}, which is not a tmpdir that the Choria transport built for #{target.safe_name}",
+            'bolt/choria-unexpected-path'
+          )
+        end
+
+        "chown -R -- #{Shellwords.shellescape(user)} #{Shellwords.shellescape(tmpdir)}"
+      end
+
+      # Prepend the words that run a command as the user on a POSIX node.
+      # Returns the command unchanged without a user.
+      #
+      # @param target [Bolt::Target] Target whose run-as-command and sudo-executable options decide the words
+      # @param command [String] The command to run as the user
+      # @param user [String, nil] The user to run as, from run_as_user
+      # @return [String] Command with the words prepended
+      def prepend_run_as(target, command, user)
+        user ? "#{Bolt::Shell::Bash.run_as_prefix(target, user)} #{command}" : command
+      end
+
       # Build a chmod +x command. Returns nil on Windows (not needed).
       #
       # @param target [Bolt::Target] Used for platform detection
@@ -371,11 +404,8 @@ module Bolt
       end
 
       # Convert task arguments to PT_-prefixed environment variable hash.
-      # Duplicated from Bolt::Shell#envify_params. We don't use Bolt::Shell
-      # classes because they interleave command building with connection-based
-      # execution (IO pipes, sudo prompts). With the Choria transport, we just
-      # need to build the command and send it via RPC so all the shell agents
-      # on the targets can execute it themselves.
+      # Duplicated from Bolt::Shell#envify_params, since a shell object needs
+      # a connection and the Choria transport has none.
       #
       # @param params [Hash{String => Object}] Task parameter names to values
       # @return [Hash{String => String}] Environment variables with PT_ prefix

@@ -264,6 +264,92 @@ describe 'Bolt::Transport::Choria bolt_tasks' do
       )
     end
 
+    it 'starts the task as the run-as user on the Linux target, and in a request of its own without the user on the Windows target' do
+      [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria run-as], 'deploy') }
+      requests = stub_bolt_tasks_job
+
+      results = transport.batch_task([target, target2], task, {})
+
+      starts = requests.select { |request| request[:action] == :run_no_wait }
+      expect(starts.map { |request| request.slice(:identities, :run_as) })
+        .to contain_exactly({ identities: ['node1.example.com'], run_as: 'deploy' }, { identities: ['node2.example.com'] })
+      expect(results.map(&:value)).to all(eq('result' => 'ok'))
+    end
+
+    it 'starts the task as the user of the call' do
+      requests = stub_bolt_tasks_job
+
+      transport.batch_task([target], task, {}, { run_as: 'deploy' })
+
+      expect(requests.find { |request| request[:action] == :run_no_wait }).to include(run_as: 'deploy')
+    end
+
+    it 'starts the task as a run-as user of the length that the agent accepts' do
+      user = 'u' * 32
+      inventory.set_config(target, %w[choria run-as], user)
+      requests = stub_bolt_tasks_job
+
+      transport.batch_task([target], task, {})
+
+      expect(requests.find { |request| request[:action] == :run_no_wait }).to include(run_as: user)
+    end
+
+    it 'gives the Linux target of a run-as user longer than the agent accepts the error before the first request, and runs the Windows target' do
+      user = 'u' * 33
+      [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria run-as], user) }
+      requests = stub_bolt_tasks_job
+
+      results = transport.batch_task([target, target2], cross_platform_task, {})
+
+      expect(results.find { |result| result.target == target }.error_hash).to include(
+        'kind' => 'bolt/choria-unsupported-task',
+        'msg' => "The run-as user '#{user}' is 33 characters long, and the bolt_tasks agent accepts 32. #{hint}"
+      )
+      expect(requests.map { |request| request[:identities] }.uniq).to eq([['node2.example.com']])
+      expect(results.find { |result| result.target == target2 }.value).to eq('result' => 'ok')
+    end
+
+    { 'no run-as user' => {}, 'the run-as user root, which the Choria server runs as' => { run_as: 'root' } }.each do |description, options|
+      it "starts the task without the run_as input for #{description}" do
+        requests = stub_bolt_tasks_job
+
+        transport.batch_task([target], task, {}, options)
+
+        expect(requests.find { |request| request[:action] == :run_no_wait }).not_to include(:run_as)
+      end
+    end
+
+    { 'run-as-command' => %w[doas -u], 'sudo-executable' => '/usr/local/bin/sudo' }.each do |option, value|
+      it "warns once that run-as-command and sudo-executable have no effect, and runs the task, when #{option} is set for a user" do
+        inventory.set_config(target, %w[choria run-as], 'deploy')
+        inventory.set_config(target, ['choria', option], value)
+        stub_bolt_tasks_job
+        expect(Bolt::Logger).to receive(:warn_once).with(
+          'choria_bolt_tasks_run_as_options',
+          'The run-as-command and sudo-executable options have no effect on a task that runs through the bolt_tasks agent, ' \
+          "which switches to the run-as user itself. #{hint}"
+        )
+
+        expect(transport.batch_task([target], task, {}).first.value).to eq('result' => 'ok')
+      end
+    end
+
+    it 'does not warn about run-as-command without a user' do
+      inventory.set_config(target, %w[choria run-as-command], %w[doas -u])
+      stub_bolt_tasks_job
+      expect(Bolt::Logger).not_to receive(:warn_once)
+
+      transport.batch_task([target], task, {})
+    end
+
+    it 'does not warn about run-as-command for a Windows target, where run-as has no effect' do
+      inventory.set_config(target2, %w[choria run-as-command], %w[doas -u])
+      stub_bolt_tasks_job
+      expect(Bolt::Logger).not_to receive(:warn_once)
+
+      transport.batch_task([target2], task, {}, { run_as: 'deploy' })
+    end
+
     { 'tmpdir' => '/var/tmp', 'cleanup' => false }.each do |option, value|
       it "warns once that tmpdir and cleanup have no effect, and runs the task, when #{option} is #{value}" do
         inventory.set_config(target, ['choria', option], value)

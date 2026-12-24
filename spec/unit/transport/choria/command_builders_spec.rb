@@ -99,6 +99,12 @@ describe 'Bolt::Transport::Choria command builders' do
     end
   end
 
+  describe '#chown_tmpdir_command' do
+    it 'refuses to build a chown of a path that is not a tmpdir of the transport' do
+      expect { transport.chown_tmpdir_command(target, 'deploy', '/tmp') }.to raise_error(Bolt::Error, /Refusing to change the owner/)
+    end
+  end
+
   describe '#remove_job_dirs_command (POSIX)' do
     let(:handle) { '0f8fad5b-d9cb-469f-a165-70867728950e' }
 

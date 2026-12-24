@@ -26,16 +26,16 @@ module Bolt
     #     them via task_wrapper. All other operations fail with an error that
     #     names the agent they need.
     #
-    #   shell agent installed (>= 1.2.1): run_command, run_script, and
+    #   shell agent installed: run_command, run_script, and
     #     run_task work. run_task uses the bolt_tasks agent by default.
     #     To run local tasks via the shell agent, set task-agent to 'shell'
     #     in project config or specify --choria-task-agent shell.
     #
-    #   file_transfer agent installed (>= 1.0.0): upload and download work.
+    #   file_transfer agent installed: upload and download work.
     #     The controller needs the agent module's client files, which carry
     #     the client library the transport uses.
     #
-    #   openbolt_apply agent installed (>= 1.0.0): apply blocks, apply_prep,
+    #   openbolt_apply agent installed: apply blocks, apply_prep,
     #     and get_resources work. The node needs the OpenVox agent, since the
     #     openbolt_apply agent runs on its Ruby.
     class Choria < Base
@@ -159,11 +159,11 @@ module Bolt
         end
         # Every option is part of the key, so that a value a batch method reads
         # from a batch's first target is the value of every target of the
-        # batch. The exceptions are host and run-as, which are read for each
-        # target, collective, which is in the key through collective_for, and
-        # the options of the client, which is configured once for the process.
+        # batch. The exceptions are host, which is read for each target,
+        # collective, which is in the key through collective_for, and the
+        # options of the client, which is configured once for the process.
         batch_options = Bolt::Config::Transport::Choria::OPTIONS -
-                        %w[brokers collective config-file host mcollective-certname run-as ssl-ca ssl-cert ssl-key]
+                        %w[brokers collective config-file host mcollective-certname ssl-ca ssl-cert ssl-key]
         grouped.group_by { |target| [collective_for(target), target.options.slice(*batch_options)] }.values + alone.zip
       end
 
@@ -208,7 +208,7 @@ module Bolt
 
           # The results var here is the error results for incapable targets, to which we'll add in
           # the successful results from the capable targets as we go.
-          capable, results = prepare_targets(targets, chosen_agent, result_opts, run_as: options[:run_as], &recorder)
+          capable, results = prepare_targets(targets, chosen_agent, result_opts, &recorder)
 
           logger.debug { "Task #{task.name} routing: agent: #{chosen_agent}, #{capable.size} capable / #{targets.size - capable.size} incapable" }
 
@@ -222,9 +222,9 @@ module Bolt
 
             results += case chosen_agent
                        when 'bolt_tasks'
-                         run_task_via_bolt_tasks(capable, task, unwrapped_by_target, result_opts, &recorder)
+                         run_task_via_bolt_tasks(capable, task, unwrapped_by_target, result_opts, run_as: options[:run_as], &recorder)
                        when 'shell'
-                         run_task_via_shell(capable, task, unwrapped_by_target, result_opts, &recorder)
+                         run_task_via_shell(capable, task, unwrapped_by_target, result_opts, run_as: options[:run_as], &recorder)
                        else
                          raise Bolt::Error.new(
                            "Unsupported task-agent '#{chosen_agent}'",

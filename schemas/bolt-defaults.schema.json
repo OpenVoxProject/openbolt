@@ -672,6 +672,16 @@
                 }
               ]
             },
+            "run-as-command": {
+              "oneOf": [
+                {
+                  "$ref": "#/transport_definitions/run-as-command"
+                },
+                {
+                  "$ref": "#/definitions/_plugin"
+                }
+              ]
+            },
             "ssl-ca": {
               "oneOf": [
                 {
@@ -696,6 +706,16 @@
               "oneOf": [
                 {
                   "$ref": "#/transport_definitions/ssl-key"
+                },
+                {
+                  "$ref": "#/definitions/_plugin"
+                }
+              ]
+            },
+            "sudo-executable": {
+              "oneOf": [
+                {
+                  "$ref": "#/transport_definitions/sudo-executable"
                 },
                 {
                   "$ref": "#/definitions/_plugin"

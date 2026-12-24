@@ -46,11 +46,11 @@ describe Bolt::Transport::Choria do
       expect(library.clients).to be_empty
     end
 
-    it 'refuses a run_as user other than root with the escalate error and builds no client' do
+    it 'uploads as the user the call names through the run_as keyword of the library' do
       results = transport.batch_upload([target], source, destination, { run_as: 'deploy' })
 
-      expect(results.first.error_hash).to include(run_as_error(target, 'deploy'))
-      expect(library.clients).to be_empty
+      expect(results.first.ok?).to be(true)
+      expect(library.clients.last.uploads).to eq([[source, destination, ['node1.example.com'], { run_as: 'deploy' }]])
     end
 
     it 'builds the client with the batch options and the transport logger' do
@@ -122,8 +122,7 @@ describe Bolt::Transport::Choria do
       expect(results.find { |result| result.target == target }.ok?).to be(true)
     end
 
-    # The error kind a user sees for each failure kind the library answers
-    # at version 1.0.0.
+    # The error kind a user sees for each failure kind the library answers.
     {
       no_response: 'bolt/choria-no-response',
       rpc_error: 'bolt/choria-rpc-error',
@@ -296,11 +295,11 @@ describe Bolt::Transport::Choria do
       expect(results.first.action).to eq('download')
     end
 
-    it 'refuses a run_as user other than root with the escalate error and builds no client' do
+    it 'downloads as the user the call names through the run_as keyword of the library' do
       results = transport.batch_download([target], '/var/log/app.log', workdir, { run_as: 'deploy' })
 
-      expect(results.first.error_hash).to include(run_as_error(target, 'deploy'))
-      expect(library.clients).to be_empty
+      expect(results.first.ok?).to be(true)
+      expect(library.clients.last.downloads).to eq([['/var/log/app.log', { 'node1.example.com' => directory_for(target) }, { run_as: 'deploy' }]])
     end
 
     it 'fires node_start and node_result for every target' do
@@ -359,11 +358,97 @@ describe Bolt::Transport::Choria do
       expect(result.action).to eq('download')
     end
 
-    it 'refuses a run_as user other than root in its options and builds no client' do
+    it 'downloads as the user in its options' do
       result = transport.download(target, '/var/log/app.log', '/srv/logs', { run_as: 'deploy' })
 
-      expect(result.error_hash).to include(run_as_error(target, 'deploy'))
-      expect(library.clients).to be_empty
+      expect(result.ok?).to be(true)
+      expect(library.clients.last.downloads).to eq([['/var/log/app.log', { 'node1.example.com' => '/srv/logs' }, { run_as: 'deploy' }]])
+    end
+  end
+
+  describe 'a transfer as another user' do
+    it 'downloads from a Windows target in a call of its own without the user, since run-as has no effect there' do
+      stub_agents(target2, %w[rpcutil file_transfer], os_family: 'windows')
+      [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria run-as], 'deploy') }
+
+      results = transport.batch_download([target, target2], '/var/log/app.log', '/srv/logs')
+
+      expect(results.map(&:ok?)).to eq([true, true])
+      # The transport expands the destination, which adds a drive on a Windows controller
+      node1_dir, node2_dir = %w[node1 node2].map { |name| File.expand_path("/srv/logs/choria%3A%2F%2F#{name}.example.com") }
+      expect(library.clients.flat_map(&:downloads))
+        .to contain_exactly(['/var/log/app.log', { 'node1.example.com' => node1_dir }, { run_as: 'deploy' }],
+                            ['/var/log/app.log', { 'node2.example.com' => node2_dir }])
+    end
+
+    it 'uploads without a user for the run-as user root, which the Choria server runs as' do
+      result = transport.batch_upload([target], source, destination, { run_as: 'root' }).first
+
+      expect(result.ok?).to be(true)
+      expect(library.clients.last.uploads).to eq([[source, destination, ['node1.example.com']]])
+    end
+
+    { 'run-as-command' => %w[doas -u], 'sudo-executable' => '/usr/local/bin/sudo' }.each do |option, value|
+      it "warns once that run-as-command and sudo-executable have no effect, and downloads, when #{option} is set for a user" do
+        inventory.set_config(target, %w[choria run-as], 'deploy')
+        inventory.set_config(target, ['choria', option], value)
+        expect(Bolt::Logger).to receive(:warn_once).with(
+          'choria_transfer_run_as_options',
+          'The run-as-command and sudo-executable options have no effect on an upload or a download over the Choria transport. ' \
+          'The file_transfer agent switches to the run-as user itself.'
+        )
+
+        result = transport.download(target, '/var/log/app.log', '/srv/logs')
+
+        expect(result.ok?).to be(true)
+      end
+    end
+
+    it 'does not warn about run-as-command without a user' do
+      inventory.set_config(target, %w[choria run-as-command], %w[doas -u])
+      expect(Bolt::Logger).not_to receive(:warn_once)
+
+      transport.download(target, '/var/log/app.log', '/srv/logs')
+    end
+
+    it 'does not warn about run-as-command for a Windows target, where run-as has no effect' do
+      stub_agents(target, %w[rpcutil file_transfer], os_family: 'windows')
+      inventory.set_config(target, %w[choria run-as-command], %w[doas -u])
+      expect(Bolt::Logger).not_to receive(:warn_once)
+
+      transport.download(target, '/var/log/app.log', '/srv/logs', { run_as: 'deploy' })
+    end
+  end
+
+  describe 'a transfer with a client library before 1.1.0' do
+    let(:library_error) do
+      { 'kind' => 'bolt/choria-file-transfer-library',
+        'msg' => 'The file_transfer client library on this host is older than 1.1.0, which the Choria transport requires. ' \
+                 'Update the mcollective_agent_file_transfer module to 1.1.0 or later where OpenBolt runs.' }
+    end
+
+    before do
+      stub_const('BoltSpec::FakeFileTransfer::Client', library::ClientWithoutRunAs)
+      # A Windows target gets a library call of its own when the POSIX targets have a user
+      stub_agents(target2, %w[rpcutil file_transfer], os_family: 'windows')
+    end
+
+    { 'without a user' => {}, 'as a user' => { run_as: 'deploy' } }.each do |description, options|
+      it "gives every target the library error for an upload #{description} and uploads nothing" do
+        results = transport.batch_upload([target, target2], source, destination, options)
+
+        expect(results.map(&:target)).to eq([target, target2])
+        expect(results.map(&:error_hash)).to all(include(library_error))
+        expect(library.clients.flat_map(&:uploads)).to be_empty
+      end
+
+      it "gives every target the library error for a download #{description} and downloads nothing" do
+        results = transport.batch_download([target, target2], '/var/log/app.log', '/srv/logs', options)
+
+        expect(results.map(&:target)).to eq([target, target2])
+        expect(results.map(&:error_hash)).to all(include(library_error))
+        expect(library.clients.flat_map(&:downloads)).to be_empty
+      end
     end
   end
 

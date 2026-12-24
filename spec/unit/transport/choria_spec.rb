@@ -267,8 +267,9 @@ describe Bolt::Transport::Choria do
     it 'puts targets of 1 collective into separate batches when they differ in an option a batch reads from its first target' do
       values = { 'apply-timeout' => 10, 'broker-timeout' => 10, 'cleanup' => false, 'command-timeout' => 10,
                  'file-transfer-timeout' => 10, 'interpreters' => { '.rb' => '/usr/bin/ruby' }, 'message-data-size' => 10,
-                 'puppet-environment' => 'staging', 'rpc-timeout' => 10, 'task-agent' => 'shell', 'task-timeout' => 10,
-                 'tmpdir' => '/var/tmp', 'upload-batch-size' => 10 }
+                 'puppet-environment' => 'staging', 'rpc-timeout' => 10, 'run-as' => 'deploy', 'run-as-command' => %w[sudo -nu],
+                 'sudo-executable' => '/usr/local/bin/sudo', 'task-agent' => 'shell', 'task-timeout' => 10, 'tmpdir' => '/var/tmp',
+                 'upload-batch-size' => 10 }
 
       values.each do |option, value|
         other = inventory.get_target("choria://#{option}.example.com")
@@ -281,7 +282,6 @@ describe Bolt::Transport::Choria do
     it 'keeps targets in 1 batch when they differ only in options that are read for each target' do
       inventory.set_config(target, %w[choria command-timeout], 10)
       inventory.set_config(target2, %w[choria command-timeout], 10)
-      inventory.set_config(target2, %w[choria run-as], 'root')
       inventory.set_config(target, %w[choria host], 'a.example.com')
       inventory.set_config(target2, %w[choria host], 'b.example.com')
 
@@ -357,16 +357,6 @@ describe Bolt::Transport::Choria do
           result = transport.batch_task([target], task, {}).first
           expect(result.ok?).to be false
           expect(result.error_hash['msg']).to match(/bolt_tasks.*not available/)
-        end
-
-        it 'refuses a run_as user other than root with the escalate error and sends bolt_tasks nothing' do
-          stub_agents(target, %w[rpcutil bolt_tasks])
-          expect(mock_rpc_client).not_to receive(:download)
-          expect(mock_rpc_client).not_to receive(:run_no_wait)
-
-          result = transport.batch_task([target], task, {}, { run_as: 'deploy' }).first
-
-          expect(result.error_hash).to include(run_as_error(target, 'deploy'))
         end
 
         it 'starts a .ps1 task without an input method with the powershell input method on a Windows target' do
@@ -459,17 +449,6 @@ describe Bolt::Transport::Choria do
           result = transport.batch_task([target], task, {}).first
           expect(result.ok?).to be false
           expect(result.error_hash['msg']).to match(/shell.*not available/)
-        end
-
-        it 'refuses a run_as user other than root with the escalate error and sends the shell agent nothing' do
-          stub_agents(target, %w[rpcutil shell])
-          inventory.set_config(target, %w[choria task-agent], 'shell')
-          expect(mock_rpc_client).not_to receive(:run)
-          expect(mock_rpc_client).not_to receive(:start)
-
-          result = transport.batch_task([target], task, {}, { run_as: 'deploy' }).first
-
-          expect(result.error_hash).to include(run_as_error(target, 'deploy'))
         end
 
         it 'reports an invalid forced agent value as the result of the target' do

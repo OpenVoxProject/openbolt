@@ -62,8 +62,8 @@ module BoltSpec
         FakeFileTransfer.clients << self
       end
 
-      def upload(source, destination, identities)
-        @uploads << [source, destination, identities.dup]
+      def upload(source, destination, identities, run_as: nil)
+        @uploads << call_record([source, destination, identities.dup], run_as)
         hold_the_lock
         script = FakeFileTransfer.upload_script
         return script.call(source, destination, identities) if script
@@ -71,8 +71,8 @@ module BoltSpec
         identities.to_h { |identity| [identity, Outcome.success(identity, destination)] }
       end
 
-      def download(source, destinations)
-        @downloads << [source, destinations.dup]
+      def download(source, destinations, run_as: nil)
+        @downloads << call_record([source, destinations.dup], run_as)
         hold_the_lock
         script = FakeFileTransfer.download_script
         return script.call(source, destinations) if script
@@ -82,12 +82,32 @@ module BoltSpec
 
       private
 
+      # The arguments of a call, with its run_as keyword last when the call
+      # names a user.
+      def call_record(arguments, run_as)
+        run_as ? arguments + [{ run_as: run_as }] : arguments
+      end
+
       # The real client takes the transport's lock for every call, so a
       # caller that already holds it stops there, which a Mutex reports as
       # a ThreadError.
       def hold_the_lock
         @arguments[:mutex].synchronize {}
       end
+    end
+
+    # A client of the library before 1.1.0, whose upload and download take
+    # no run_as. A spec stubs Client with it.
+    class ClientWithoutRunAs < Client
+      # rubocop:disable Lint/UselessMethodDefinition
+      def upload(source, destination, identities)
+        super
+      end
+
+      def download(source, destinations)
+        super
+      end
+      # rubocop:enable Lint/UselessMethodDefinition
     end
   end
 end

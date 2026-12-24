@@ -212,14 +212,31 @@ describe Bolt::Transport::Choria::Apply::Run do
       expect(events.select { |event| event[:type] == :node_start }.map { |event| event[:target] }).to contain_exactly(target, target2)
       expect(events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }).to contain_exactly(target, target2)
     end
+  end
 
-    it 'refuses a run_as user other than root for a POSIX target before any request' do
+  describe 'a run as another user' do
+    it 'warns that a run_as user other than root has no effect on a POSIX target, and runs the job as root' do
       requests = stub_apply_job(target => { stdout: report })
+      expect(Bolt::Logger).to receive(:warn_once).with(
+        'choria_apply_run_as',
+        'Run-as has no effect on an apply block, apply_prep, or get_resources over the Choria transport. The openbolt_apply ' \
+        "Choria agent runs them as the user of the Choria server, which is root, and not as 'deploy'."
+      )
 
       result = transport.batch_task([target], task, arguments, { run_as: 'deploy' }).first
 
-      expect(result.error_hash).to include(run_as_error(target, 'deploy'))
-      expect(requests).to be_empty
+      expect(result.value).to eq('status' => 'unchanged')
+      expect(requests.find { |request| request[:action] == :run }).not_to include(:run_as)
+    end
+
+    it 'does not warn about a run_as user in a batch of only Windows targets' do
+      stub_agents([target, target2], %w[rpcutil openbolt_apply], os_family: 'windows')
+      stub_apply_job(target => { stdout: report }, target2 => { stdout: report })
+      expect(Bolt::Logger).not_to receive(:warn_once)
+
+      results = transport.batch_task([target, target2], task, arguments, { run_as: 'deploy' })
+
+      expect(results.count(&:ok?)).to eq(2)
     end
   end
 

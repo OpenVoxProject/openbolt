@@ -262,6 +262,27 @@
                         }
                       ]
                     },
+                    "run-as-command": {
+                      "description": "The command to elevate permissions. OpenBolt appends the user and command strings to the configured `run-as-command` before running it on the target. This command must not require an interactive password prompt, and the `sudo-password` option is ignored when `run-as-command` is specified. The `run-as-command` must be specified as an array.",
+                      "oneOf": [
+                        {
+                          "type": "array",
+                          "items": {
+                            "oneOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "$ref": "#/definitions/_plugin"
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "$ref": "#/definitions/_plugin"
+                        }
+                      ]
+                    },
                     "ssl-ca": {
                       "description": "The path to the CA certificate for Choria TLS connections. Overrides the CA from the Choria client configuration file.",
                       "oneOf": [
@@ -286,6 +307,17 @@
                     },
                     "ssl-key": {
                       "description": "The path to the client private key for Choria TLS connections. Overrides the key from the Choria client configuration file.",
+                      "oneOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/definitions/_plugin"
+                        }
+                      ]
+                    },
+                    "sudo-executable": {
+                      "description": "The executable to use when escalating to the configured `run-as` user. This is useful when you want to escalate using the configured `sudo-password`, since `run-as-command` does not use `sudo-password` or support prompting. The command executed on the target is `<sudo-executable> -S -u <user> -p custom_bolt_prompt <command>`. **This option is experimental.**",
                       "oneOf": [
                         {
                           "type": "string"
