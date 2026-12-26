@@ -683,6 +683,20 @@ describe Bolt::CLI do
       end
     end
 
+    describe 'the --sudo-password flag' do
+      let(:options) { { subcommand: 'command', action: 'run', object: 'whoami', targets: ['web1,web2'], 'sudo-password': 'secret' } }
+
+      it 'warns that it has no effect when a target uses the Choria transport' do
+        allow(inventory).to receive(:get_targets).with(['web1,web2'], ext_glob: true)
+                                                 .and_return([double('target', transport: 'ssh'), double('target', transport: 'choria')])
+        warning = 'The --sudo-password and --sudo-password-prompt flags have no effect on targets that use the Choria transport, ' \
+                  'since the Choria server runs as root and sudo asks root for no password. [ID: choria_sudo_password]'
+
+        cli.execute(options)
+        expect(@log_output.readlines).to include(/WARN .* #{Regexp.escape(warning)}/)
+      end
+    end
+
     describe 'query' do
       let(:options)    { { subcommand: 'command', action: 'run', object: 'whoami', query: query } }
       let(:pdb_client) { double('pdb_client').as_null_object }

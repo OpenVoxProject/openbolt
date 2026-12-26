@@ -66,21 +66,21 @@ describe Bolt::Shell::Bash do
     describe "when sudo prompt is present" do
       it "writes the sudo password to stdin" do
         inventory.set_config(target, target.transport, 'sudo-password' => 'my-password')
-        result = shell.handle_sudo(stdin, shell.sudo_prompt, "")
+        result = shell.handle_sudo(stdin, described_class::SUDO_PROMPT, "")
         expect(result).to be_empty
         expect(stdin.string).to eq("my-password\n")
       end
 
       it "uses password as the default sudo-password" do
         inventory.set_config(target, target.transport, 'password' => 'my-password')
-        result = shell.handle_sudo(stdin, shell.sudo_prompt, "")
+        result = shell.handle_sudo(stdin, described_class::SUDO_PROMPT, "")
         expect(result).to be_empty
         expect(stdin.string).to eq("my-password\n")
       end
 
       it "fails if no sudo password is set" do
         err = /Sudo password.*was not provided/
-        expect { shell.handle_sudo(stdin, shell.sudo_prompt, "") }.to raise_error(Bolt::Node::EscalateError, err)
+        expect { shell.handle_sudo(stdin, described_class::SUDO_PROMPT, "") }.to raise_error(Bolt::Node::EscalateError, err)
       end
     end
 
@@ -226,6 +226,29 @@ describe Bolt::Shell::Bash do
     it "uses a run-as-comand" do
       inventory.set_config(target, 'ssh', 'run-as' => 'soandso', 'run-as-command' => %w[my run-as command])
       expect(connection).to receive(:execute).with(/my run-as command soandso .* whoami/)
+
+      shell.run_command('whoami')
+    end
+
+    it "puts exactly sudo, its flags, the user, and the prompt in front of the command" do
+      inventory.set_config(target, 'ssh', 'run-as' => 'soandso')
+      expect(connection).to receive(:execute)
+        .with('sudo -S -H -u soandso -p \[sudo\]\ Bolt\ needs\ to\ run\ as\ another\ user,\ password:\  sh -c cd\;\ whoami')
+
+      shell.run_command('whoami')
+    end
+
+    it "puts the sudo-executable in place of sudo and keeps the flags, the user, and the prompt" do
+      inventory.set_config(target, 'ssh', 'run-as' => 'soandso', 'sudo-executable' => 'mysudo')
+      expect(connection).to receive(:execute)
+        .with('mysudo -S -H -u soandso -p \[sudo\]\ Bolt\ needs\ to\ run\ as\ another\ user,\ password:\  sh -c cd\;\ whoami')
+
+      shell.run_command('whoami')
+    end
+
+    it "puts only the run-as-command and the user in front of the command" do
+      inventory.set_config(target, 'ssh', 'run-as' => 'soandso', 'run-as-command' => %w[my run-as command])
+      expect(connection).to receive(:execute).with('my run-as command soandso sh -c cd\;\ whoami')
 
       shell.run_command('whoami')
     end

@@ -70,7 +70,7 @@ gem, which provides `MCollective::RPC::Client`. Despite the MCollective name
   ([overlookinfra/file_transfer-agent](https://github.com/overlookinfra/file_transfer-agent)),
   a Choria external agent written in Ruby. Provides `put`, `abort`,
   `get`, `stat`, `list`, and `mkdir` for chunked transfers with
-  whole-file SHA-256 verification. Version 1.0.0+ required. The agent
+  whole-file SHA-256 verification. Version 1.1.0+ required. The agent
   design, its semantics, and its own specs live in that repository. The
   client side of the protocol, `MCollective::Util::FileTransfer`, ships in
   the same module as client files and has to be installed on the controller
@@ -134,8 +134,8 @@ The method is serialized by `@rpc_mutex` (see Threading Model).
 `batches(targets)` groups targets by their Choria collective and by the
 values of their other options. A batch method reads the options of a batch
 from its first target, and every target of the batch has the same values.
-The grouping leaves out `host` and `run-as`, which are read for each target,
-and the options that configure the client once for the process: `brokers`,
+The grouping leaves out `host`, which is read for each target, and the
+options that configure the client once for the process: `brokers`,
 `config-file`, `mcollective-certname`, `ssl-ca`, `ssl-cert`, and `ssl-key`.
 A target without a host, or with options that fail validation, gets a batch
 of its own, so its error fails only that target. Each group runs in its own
@@ -147,9 +147,8 @@ batch method:
 1. `configure_client(target)` for one-time MCollective setup
 2. `discover_agents(targets)` for agent detection
 3. Partition targets into capable and incapable based on agent availability
-4. Refuse the capable POSIX targets whose run-as user is not `root`
-5. Emit error results for incapable and refused targets immediately
-6. Return `[capable_targets, error_results]`
+4. Emit error results for incapable targets immediately
+5. Return `[capable_targets, error_results]`
 
 **Same-path trick for tmpdir:** The targets of a batch that run the same
 script or task implementation on one platform get the same tmpdir path
@@ -461,33 +460,42 @@ a single NATS hiccup from crashing the entire batch.
 
 ### prepare_targets
 
-The common setup pattern used by every batch method. Combines five steps into
+The common setup pattern used by every batch method. Combines four steps into
 one call:
 
 1. `configure_client(target)` for one-time MCollective setup
 2. `discover_agents` for the targets that are not known to have the agent
    (see Agent Discovery and Caching)
 3. Partition targets by agent availability using `has_agent?`
-4. Refuse each target that has the agent, is not a Windows target, and whose
-   user is set and is not exactly `root`
-5. Emit error results (via callback) for targets missing the required agent,
-   the discovery error for each target discovery failed for, and the
-   refusal of each refused target
+4. Emit error results (via callback) for targets missing the required agent
+   and the discovery error for each target discovery failed for
 
 Returns `[capable_targets, error_results]`. The caller proceeds with only
 capable targets while error results are already emitted to the user.
 
-The user is the call's `run_as` option, which a plan's `_run_as` sets, and
-otherwise the target's `run-as` option, which the `--run-as` flag and the
-transport config set. This is the order the Bash shell of the other
-transports uses. Every batch method passes its `options[:run_as]` to
-`prepare_targets`. The agents run everything as the Choria server's user,
-which is `root` in Choria's packages, so the transport accepts only `root`
-for run-as. A refused target gets a result of kind
-`puppetlabs.tasks/escalate-error`, the kind of `Bolt::Node::EscalateError`,
-and nothing beyond discovery is sent to it. A Windows target is never
-refused, since the PowerShell shell the other transports use for Windows
-ignores the run-as user.
+### Run-as
+
+The run-as user of an operation is the call's `run_as` option, which a
+plan's `_run_as` sets, and otherwise the `run-as` option, which the
+`--run-as` flag and the transport config set (`run_as_user`). This is the
+order the Bash shell of the other transports uses. Every target of a batch
+has the same `run-as` (see Batching Model). `root` counts as no user, since
+the Choria server runs as root, and a Windows target ignores the user, like
+the PowerShell shell that the other transports use for Windows.
+
+The transport takes `run-as-command` and `sudo-executable` but no
+`sudo-password`, since sudo asks root for no password. The `--sudo-password`
+and `--sudo-password-prompt` flags get the `choria_sudo_password` warning
+under the same conditions as `--concurrency` (see OpenBolt concurrency vs.
+Choria concurrency). Each route handles the user in its own way:
+
+- The shell path runs the job through sudo (see Run-as on the shell path).
+- The bolt_tasks route passes the user to the bolt_tasks agent (see
+  bolt_tasks route limits).
+- An upload or a download passes the user to the file_transfer agent (see
+  The file_transfer client library).
+- An apply block, `apply_prep`, and `get_resources` run as root and get the
+  `choria_apply_run_as` warning.
 
 ### run_task_via_shell input_method handling
 
@@ -557,6 +565,17 @@ the client config put on the load path. When it is missing, every capable
 target of the call gets a `bolt/choria-file-transfer-library` result naming
 the module to apply.
 
+A transfer with a run-as user passes it to the library as `run_as:`, and the
+agent does its file system work on the node as that user. The Windows
+targets of the batch get a transfer of their own without the user, since the
+agent refuses `run_as` there. A library that does not take `run_as:` is
+older than 1.1.0. It fails every transfer with
+`bolt/choria-file-transfer-library`, also one without a user, since it sends
+some paths that the agent refuses, such as a path with a trailing separator.
+`run-as-command` and `sudo-executable` have no effect on a transfer, and a
+transfer with a user gets the `choria_transfer_run_as_options` warning when
+one of them is set.
+
 ## Architectural Decisions
 
 ### Async execution to avoid DDL timeouts
@@ -599,6 +618,8 @@ and the hint to use the shell agent:
   WinRM as well.
 - The file list or the arguments are longer as JSON than the agent's DDL
   accepts. `ddl_input_limit` reads the limit, and a limit of 0 means none.
+- The target is a POSIX target, and the run-as user is longer than the
+  agent's DDL accepts. `ddl_input_limit` reads this limit as well.
 - The task takes its input from the environment only and gets a parameter
   that the agent would not pass as JSON, such as a non-empty hash.
 
@@ -612,6 +633,19 @@ string. A `tmpdir` or `cleanup` that differs from its default gets the
 start gets a sentence about the task on the OpenVox server and the hint to
 use the shell agent.
 
+The route passes the run-as user to the agent's `run_no_wait` action as
+`run_as`, and the agent switches to the user itself. A Windows target gets
+a start request of its own without the user. `run-as-command` and
+`sudo-executable` have no effect on the route, and a task with a user and a
+POSIX target gets the `choria_bolt_tasks_run_as_options` warning when one of
+them is set. The bolt_tasks agent of choria-mcorpc-support 2.28.0 does not
+start a task for a run-as user that cannot enter its spool directory. The
+agent creates that directory for root and root's group only, and it opens
+the task's output files there after it has switched to the user. The start
+request then gets no reply, and each of its targets fails with kind
+`bolt/choria-no-response` after `rpc-timeout`. With `task-agent: shell`, the
+task runs as the user.
+
 ### Batched shell polling
 
 Shell polling uses `shell.list` + `shell.statuses` instead of per-handle
@@ -622,10 +656,12 @@ agent is required because it is the first version with `shell.statuses`.
 ### Kill on timeout
 
 When `wait_for_shell_results` times out, it kills background processes via
-`shell.kill` to prevent orphans on target nodes. This does NOT apply to
-bolt_tasks (which has no kill mechanism). A bolt_tasks task that times out
-may still be running on the node, and its `bolt/choria-task-timeout` error
-says so.
+`shell.kill` to prevent orphans on target nodes. The kill is a TERM to 1
+process, which does not always reach a command behind a shell or sudo, so
+the timeout error says that the command may still be running. This does NOT
+apply to bolt_tasks (which has no kill mechanism). A bolt_tasks task that
+times out may still be running on the node, and its
+`bolt/choria-task-timeout` error says so.
 
 ### Job directories
 
@@ -667,6 +703,19 @@ last command from `powershell.exe`, so the content ends with
 `if (-not $?) { exit 1 }`, which keeps the exit code the command would have
 had on its own. `run_command` uploads nothing, so its command and env vars
 still go through `shell.start`.
+
+### Run-as on the shell path
+
+On a POSIX target with a run-as user, the shell path puts the Bash shell's
+sudo words, `sudo -S -H -u USER -p PROMPT` with `sudo-executable` in place
+of `sudo`, or `run-as-command` followed by the user, in front of what the
+agent starts (`prepend_run_as`). A command runs in `sh -c` behind them, so
+every command of the line runs as the user. A script or task is staged as
+root, `chown -R` then gives the user the tmpdir, and the run file starts
+through sudo. Unlike with the Bash shell over SSH, the tmpdir keeps its
+group, the command gets no `cd` to the user's home, and cleanup runs as
+root. Nothing answers a password prompt, since sudo asks root for no
+password.
 
 ### Consecutive failure tracking
 

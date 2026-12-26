@@ -279,7 +279,7 @@ mod 'overlookinfra-mcollective_agent_file_transfer', :latest
 ```
 
 The shell agent requires version 1.2.1 or later (for the batched `statuses`
-action). The file_transfer agent requires version 1.0.0 or later, and its
+action). The file_transfer agent requires version 1.1.0 or later, and its
 module also has to be applied on the OpenBolt controller with
 `client => true`, since it carries the client library the transport uses.
 The `bolt_tasks` agent comes from the `choria-mcollective_agent_bolt_tasks`
@@ -719,13 +719,8 @@ bolt command run 'whoami' --targets nodeA.example.com --run-as deploy
 bolt command run 'whoami' --targets nodeA.example.com --run-as root
 ```
 
-Expected: The first fails with `puppetlabs.tasks/escalate-error` before
-anything beyond agent discovery reaches the node, with:
-```
-Cannot run as user 'deploy' on nodeA.example.com. The Choria transport runs everything as the Choria server's user and accepts only 'root' for run-as.
-```
-
-The second prints `root`.
+Expected: The first prints `deploy`, which needs a `deploy` user on the
+node, and the second prints `root`.
 
 **Timeouts**
 
