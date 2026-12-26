@@ -319,6 +319,22 @@ describe Bolt::Transport::Choria do
       expect(results.map(&:error_hash)).to all(include(config_error))
     end
 
+    it 'returns the config error of every target from Bolt::Executor#run_command when the config names a plugin that the gem does not contain' do
+      inventory.set_config(target, %w[choria config-file], @choria_config_file.path)
+      inventory.set_config(target2, %w[choria config-file], @choria_config_file.path)
+      load_error = 'cannot load such file -- mcollective/connector/activemq.rb'
+      allow(MCollective::Config.instance).to receive(:loadconfig).and_raise(LoadError, load_error)
+      executor = Bolt::Executor.new
+      executor.transports['choria'] = Concurrent::Delay.new { transport }
+
+      results = executor.run_command([target, target2], 'hostname')
+
+      expect(results.map(&:target)).to contain_exactly(target, target2)
+      expect(results.map(&:error_hash)).to all(
+        include('kind' => 'bolt/choria-config-failed', 'msg' => "Choria client configuration failed: LoadError: #{load_error}")
+      )
+    end
+
     it 'gives a target without a host a batch of its own, apart from the 1 batch of the other targets' do
       expect(transport.batches([target, hostless, target2])).to contain_exactly([target, target2], [hostless])
     end
