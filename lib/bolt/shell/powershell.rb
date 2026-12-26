@@ -11,9 +11,6 @@ module Bolt
       def initialize(target, conn)
         super
 
-        extensions = [target.options['extensions'] || []].flatten.map { |ext| ext[0] == '.' ? ext : '.' + ext }
-        extensions += target.options['interpreters'].keys if target.options['interpreters']
-        @extensions = DEFAULT_EXTENSIONS + extensions
         validate_ps_version
       end
 
@@ -43,14 +40,18 @@ module Bolt
         File.extname(path).downcase == '.ps1'
       end
 
-      def validate_extensions(ext)
-        unless @extensions.include?(ext)
+      # The class methods need no connection, so that the Choria transport,
+      # which has no shell object, can call them too.
+      def self.validate_extensions(target, ext)
+        extensions = [target.options['extensions'] || []].flatten.map { |extension| extension[0] == '.' ? extension : '.' + extension }
+        extensions += target.options['interpreters'].keys if target.options['interpreters']
+        unless (DEFAULT_EXTENSIONS + extensions).include?(ext)
           raise Bolt::Node::FileError.new("File extension #{ext} is not enabled, " \
-                                          "to run it please add to 'winrm: extensions'", 'FILETYPE_ERROR')
+                                          "to run it please add to '#{target.transport}: extensions'", 'FILETYPE_ERROR')
         end
       end
 
-      def process_from_extension(path)
+      def self.process_from_extension(path)
         case Pathname(path).extname.downcase
         when '.rb'
           [
@@ -76,7 +77,7 @@ module Bolt
         end
       end
 
-      def escape_arguments(arguments)
+      def self.escape_arguments(arguments)
         arguments.map do |arg|
           arg = arg.to_s
           if arg =~ / /
@@ -89,23 +90,23 @@ module Bolt
 
       def env_declarations(env_vars)
         env_vars.map do |var, val|
-          "[Environment]::SetEnvironmentVariable(#{quote_string(var.to_s)}, #{Snippets.base64_string(val)})"
+          "[Environment]::SetEnvironmentVariable(#{self.class.quote_string(var.to_s)}, #{Snippets.base64_string(val)})"
         end
       end
 
-      def quote_string(string)
+      def self.quote_string(string)
         "'" + Bolt::Util.escape_powershell_single_quotes(string) + "'"
       end
 
       def write_executable(dir, file, filename = nil)
         filename ||= File.basename(file)
-        validate_extensions(File.extname(filename))
+        self.class.validate_extensions(target, File.extname(filename))
         destination = "#{dir}\\#{filename}"
         conn.upload_file(file, destination)
         destination
       end
 
-      def execute_process(path, arguments, stdin = nil)
+      def self.execute_process(path, arguments, stdin = nil)
         quoted_args = arguments.map { |arg| quote_string(arg) }.join(' ')
 
         quoted_path = if path =~ /^'.*'$/ || path =~ /^".*"$/
@@ -169,7 +170,7 @@ module Bolt
         end
       end
 
-      def run_ps_task(task_path, arguments, input_method)
+      def self.run_ps_task(task_path, arguments, input_method)
         # NOTE: cannot redirect STDIN to a .ps1 script inside of PowerShell
         # must create new powershell.exe process like other interpreters
         # fortunately, using PS with stdin input_method should never happen
@@ -219,13 +220,13 @@ module Bolt
                         # interpreter can be a String or Array here. Its first part should be
                         # the binary, and anything else gets prepended to the command.
                         path, *interpreter_args = interpreter
-                        args = escape_arguments(interpreter_args + Array(script_path))
+                        args = self.class.escape_arguments(interpreter_args + Array(script_path))
                         logger.trace("Running '#{script_path}' using '#{interpreter}' interpreter")
                       else
-                        path, args = *process_from_extension(script_path)
+                        path, args = *self.class.process_from_extension(script_path)
                       end
-                      args += escape_arguments(arguments)
-                      execute_process(path, args)
+                      args += self.class.escape_arguments(arguments)
+                      self.class.execute_process(path, args)
                     end
           env_assignments = options[:env_vars] ? env_declarations(options[:env_vars]) : []
           shell_init = options[:pwsh_params] ? Snippets.shell_init : ''
@@ -269,7 +270,7 @@ module Bolt
           end
 
           command = if powershell_file?(task_path) && stdin.nil?
-                      run_ps_task(task_path, arguments, input_method)
+                      self.class.run_ps_task(task_path, arguments, input_method)
                     else
                       if (interpreter = select_interpreter(task_path, target.options['interpreters']))
                         # interpreter can be a String or Array here. Its first part should be
@@ -277,9 +278,9 @@ module Bolt
                         path, *interpreter_args = interpreter
                         args = interpreter_args + [task_path]
                       else
-                        path, args = *process_from_extension(task_path)
+                        path, args = *self.class.process_from_extension(task_path)
                       end
-                      execute_process(path, args, stdin)
+                      self.class.execute_process(path, args, stdin)
                     end
 
           env_assignments = if Bolt::Task::ENVIRONMENT_METHODS.include?(input_method)
@@ -307,10 +308,10 @@ module Bolt
         if (conn.max_command_length && command.length > conn.max_command_length) ||
            wrap_command
           return with_tmpdir do |dir|
-            command += "\r\nif (!$?) { if($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }"
+            command = Snippets.exit_on_failure(command)
             script_file = File.join(dir, "#{SecureRandom.uuid}_wrapper.ps1")
             conn.upload_file(StringIO.new(command), script_file)
-            args = escape_arguments([script_file])
+            args = self.class.escape_arguments([script_file])
             script_invocation = ['powershell.exe', *PS_ARGS, '-File', *args].join(' ')
             execute(script_invocation)
           end

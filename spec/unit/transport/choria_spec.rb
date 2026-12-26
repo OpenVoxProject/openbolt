@@ -265,7 +265,7 @@ describe Bolt::Transport::Choria do
     end
 
     it 'puts targets of 1 collective into separate batches when they differ in an option a batch reads from its first target' do
-      values = { 'apply-timeout' => 10, 'broker-timeout' => 10, 'cleanup' => false, 'command-timeout' => 10,
+      values = { 'apply-timeout' => 10, 'broker-timeout' => 10, 'cleanup' => false, 'command-timeout' => 10, 'extensions' => ['py'],
                  'file-transfer-timeout' => 10, 'interpreters' => { '.rb' => '/usr/bin/ruby' }, 'message-data-size' => 10,
                  'puppet-environment' => 'staging', 'rpc-timeout' => 10, 'run-as' => 'deploy', 'run-as-command' => %w[sudo -nu],
                  'sudo-executable' => '/usr/local/bin/sudo', 'task-agent' => 'shell', 'task-timeout' => 10, 'tmpdir' => '/var/tmp',
@@ -584,6 +584,29 @@ describe Bolt::Transport::Choria do
         expect(results.find { |result| result.target == target2 }.error_hash).to include(no_implementation_for_target2)
         finished_targets = events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }
         expect(finished_targets).to contain_exactly(target, target2)
+      end
+
+      %w[bolt_tasks shell].each do |agent|
+        it 'fails only the Windows target when it does not accept the extension of the task file, with the refusal of the PowerShell shell, ' \
+           "and runs the task on the other via the #{agent} agent" do
+          [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria task-agent], agent) }
+          stub_agents(target, ['rpcutil', agent])
+          stub_agents(target2, ['rpcutil', agent], os_family: 'windows')
+          requests = stub_bolt_tasks_job
+          runs = record_shell_runs
+          record_shell_starts('node1.example.com' => 'h1', 'node2.example.com' => 'h2')
+          stub_shell_list({ target => { handle: 'h1' } })
+          stub_shell_status({ target => { handle: 'h1', stdout: '{"result":"ok"}' } })
+
+          results = transport.batch_task([target2, target], task, {})
+
+          expect(results.find { |result| result.target == target2 }.error_hash).to include(
+            'kind' => 'puppetlabs.tasks/task_file_error', 'issue_code' => 'FILETYPE_ERROR',
+            'msg' => "File extension .sh is not enabled, to run it please add to 'choria: extensions'"
+          )
+          expect(results.find { |result| result.target == target }.value).to eq('result' => 'ok')
+          expect((requests.map { |request| request[:identities] } + runs.map(&:last)).uniq).to eq([['node1.example.com']])
+        end
       end
 
       it 'fails every target and runs nothing via bolt_tasks when none has a matching implementation' do

@@ -103,6 +103,11 @@ describe Bolt::Config::Transport::Choria do
       expect { transport.new(data) }.to raise_error(Bolt::ValidationError)
     end
 
+    it 'extensions errors with wrong type' do
+      data['extensions'] = {}
+      expect { transport.new(data) }.to raise_error(Bolt::ValidationError)
+    end
+
     it 'task-agent rejects invalid values' do
       data['task-agent'] = 'not-an-agent'
       expect { transport.new(data) }.to raise_error(Bolt::ValidationError, /task-agent must be one of/)

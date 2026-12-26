@@ -45,8 +45,8 @@ Key points:
   in chunks of targets (see Batched polling and Job directories).
 - **DDLs are mandatory.** `MCollective::RPC::Client.new(agent)` loads the
   agent's DDL at construction time. DDLs for `rpcutil` and `bolt_tasks` ship
-  with the `choria-mcorpc-support` gem. The shell DDL is bundled with OpenBolt
-  at `lib/mcollective/agent/shell.ddl`.
+  with the `choria-mcorpc-support` gem. The shell and openbolt_apply DDLs are
+  bundled with OpenBolt in `lib/mcollective/agent/`.
 - **MCollective::Config is a singleton.** `loadconfig` must only be called
   once. The transport guards this with `@config_mutex` and checks
   `MCollective::Config.instance.configured`.
@@ -76,6 +76,13 @@ gem, which provides `MCollective::RPC::Client`. Despite the MCollective name
   the same module as client files and has to be installed on the controller
   (`mcollective_agent_file_transfer` with `client => true`). The transport
   is an adapter over it.
+- **openbolt_apply**: A separate plugin
+  ([overlookinfra/openbolt_apply-agent](https://github.com/overlookinfra/openbolt_apply-agent)),
+  a Choria external agent written in Ruby. Provides `put`, `run`, `status`,
+  `output`, and `cleanup` to run the helper scripts behind apply blocks,
+  `apply_prep`, and `get_resources`. Version 1.0.0+ required. It runs on the
+  Ruby of the OpenVox agent. Its semantics and its own specs live in that
+  repository. The controller needs no part of the module.
 
 ## File Layout
 
@@ -88,10 +95,16 @@ gem, which provides `MCollective::RPC::Client`. Despite the MCollective name
 | `lib/bolt/transport/choria/shell.rb` | Shell agent execution: commands, scripts, shell-path tasks. Batched polling architecture. |
 | `lib/bolt/transport/choria/bolt_tasks.rb` | bolt_tasks agent execution: download, async start, status polling, stdout unwrapping. |
 | `lib/bolt/transport/choria/file_transfer.rb` | upload and download through the file_transfer client library: targets to identities, options, outcomes to results, and the connection and logger the library calls back into. |
+| `lib/bolt/transport/choria/apply/run.rb` | Apply route: runs a helper on the targets of a batch as one job, from the uploads to the removal of the job directories. |
+| `lib/bolt/transport/choria/apply/arguments.rb` | Splits the arguments of a helper into the plugin tarball and the arguments JSON of each group of targets. |
+| `lib/bolt/transport/choria/apply/sender.rb` | Sends one file of a job to its targets in chunks. |
+| `lib/bolt/transport/choria/apply/collector.rb` | Polls the status of a job until its runs end, then fetches their stdout and stderr in pages. |
 | `lib/bolt/transport/choria/command_builders.rb` | Platform-aware command generation for POSIX and Windows (PowerShell). |
+| `lib/bolt/shell/powershell.rb`, `lib/bolt/shell/powershell/snippets.rb` | The PowerShell shell of the other transports. Its class methods and snippets build the text that starts a script or a task on a Windows target. |
 | `lib/bolt/config/transport/choria.rb` | Config class: option declarations, defaults, validation. |
 | `lib/bolt/config/transport/options.rb` | Shared option schema definitions (Choria entries added alongside other transports). |
 | `lib/mcollective/agent/shell.ddl` | Bundled shell agent DDL for client-side validation. The file_transfer DDL is not bundled, since the agent module's client files bring it with the library. |
+| `lib/mcollective/agent/openbolt_apply.ddl` | Bundled openbolt_apply agent DDL for client-side validation. |
 
 See code comments in each file for function-level detail.
 
@@ -218,7 +231,7 @@ batch_command(N targets, "hostname")
       shell_list(remaining)            # 1 RPC call: shell.list -> which are done?
       shell_statuses(completed)        # 1 RPC call per 200 targets: shell.statuses -> output
     kill_timed_out_processes(...)       # sequential shell.kill calls (only on timeout)
-    remove_job_dirs(pending)           # 1 RPC call per 40 targets: shell.run
+    remove_job_dirs(finished)          # 1 RPC call per 40 targets: shell.run
 ```
 
 Best-case total: 2 discovery + 1 start + 1 list + 1 statuses + 1 job directory
@@ -261,7 +274,7 @@ batch_task(N targets, task, args)
 
 Best-case total (single file task): 2 discovery + 1 mkdir + 1 upload + 1 chmod
 \+ 1 run file + 1 start + 1 list + 1 statuses + 1 job directory removal + 1
-cleanup = **11 RPC calls**.
+cleanup = **11 RPC calls**. A Windows target needs no chmod.
 
 The task's command, with its arguments, goes to the nodes in a run file (see
 Run files), so `shell.start` gets only a command that runs that file. Task
@@ -340,6 +353,57 @@ that one target and not the batch, except one the gem itself cannot
 convert, with null or a string for data, which fails the whole call as
 any exception in it does.
 
+### apply on N targets
+
+OpenBolt hands an apply block, `apply_prep`, and `get_resources` to the
+transport as tasks whose file is a helper script in its own `libexec`. These
+tasks take the apply route whatever `task-agent` says (`apply_helper?`). A
+task of the same name from a module is an ordinary task.
+
+```
+batch_task_with(N targets, helper task, arguments per target)
+  Apply::Run#run(targets, ...)
+    prepare_targets(targets, 'openbolt_apply')  # configure_client + 2 RPC calls
+    Sender#put(targets, job, 'helper')          # 1 RPC call per chunk of message-data-size
+    Sender#put(targets, job, 'plugins')         # 1 RPC call per chunk
+    Sender#put(group, job, 'arguments')         # 1 RPC call per chunk for each group of targets with the same arguments
+    openbolt_apply.run(job, timeout)            # 1 RPC call
+    Collector#collect(targets, job, 3600s)
+      [loop every 1 second]:
+        openbolt_apply.status(job)              # 1 RPC call per round
+      [per 48 targets, for stdout and stderr, per page of message-data-size]:
+        openbolt_apply.output(job, stream, offset, max_bytes)   # 1 RPC call
+    openbolt_apply.cleanup(job)                 # 1 RPC call
+```
+
+Best-case total for `apply_prep` and `get_resources` on up to 48 targets: 2
+discovery + 3 files + 1 run + 1 status + 1 output + 1 cleanup = **9 RPC
+calls**. An apply block has a catalog for each target, so it sends N arguments
+files and needs **8 + N RPC calls**.
+
+All targets of a batch share one job ID, 16 hex characters that name the job
+directory on each node. The directory is under
+`/opt/puppetlabs/mcollective/openbolt_apply-jobs` or
+`C:\ProgramData\PuppetLabs\choria\openbolt_apply-jobs`. `Arguments` takes the
+plugin tarball out of the task arguments, so that all targets get it in the
+same calls and as raw bytes. A chunk goes to `upload-batch-size` targets at a
+time and waits `file-transfer-timeout` for their replies, like a chunk of an
+upload. The agent checks the SHA-256 digest of a file with its last chunk. A
+target that fails a chunk drops out of the job.
+
+`run` starts a supervisor on the node and returns. The supervisor runs the
+helper with the arguments on stdin. It removes the arguments and the plugins
+when the run ends, so the catalog does not stay on the node.
+
+The transport removes the job directory of each target whose `cleanup` option
+is on. It also removes the directory of a run that timed out, whatever the
+option says, since the `cleanup` action stops a helper that still runs. When
+no reply shows that a run has ended, the directory stays and OpenBolt logs a
+warning that names it.
+
+The `tmpdir` option and an `interpreters` entry for `.rb` files have no effect
+on the route and get the `choria_apply_options` warning.
+
 ## Platform Support
 
 OS is detected during agent discovery via the `os.family` fact.
@@ -348,14 +412,18 @@ OS is detected during agent discovery via the `os.family` fact.
 - **POSIX**: `/usr/bin/env` for env vars, `Shellwords.shellescape` for
   escaping, `printf '%s'` for stdin piping, `base64 -d` for file uploads,
   `mkdir -m 700` for temp dirs
-- **Windows**: PowerShell `$env:` for env vars, single-quote doubling for
-  escaping, here-strings for stdin, `[Convert]::FromBase64String` for uploads,
-  `New-Item` for temp dirs with an ACL that leaves them open only to the
-  agent's account and the Administrators group, `powershell.exe
-  -EncodedCommand` for complex scripts
+- **Windows**: the PowerShell shell's text for commands, scripts, and tasks
+  (see PowerShell text on Windows), PowerShell `$env:` for env vars,
+  `[Convert]::FromBase64String` for uploads, `New-Item` for temp dirs with an
+  ACL that leaves them open only to the agent's account and the
+  Administrators group, `powershell.exe -EncodedCommand` for every command
+  that the shell agent gets
 
 `select_implementation` in `choria.rb` picks `.ps1` task files for Windows
 targets and `.sh` for POSIX, supporting mixed-platform batches.
+
+The apply route sends the same requests to every platform. The openbolt_apply
+agent contains the platform logic for running a helper.
 
 Inside a batch, the shell path builds commands, scripts, and tasks for each
 platform (POSIX or Windows). Every platform is built, and its files are
@@ -364,10 +432,50 @@ platforms and polls them in one loop. A platform that started before the
 next one was built or staged would run with nobody polling it if that step
 raised.
 
-`batch_script` gives a `.ps1` script on a Windows target the `pwsh_params` of
-`run_script` as named parameters, through the same snippets as a task with
-the `powershell` input method (`powershell_params_command`), with Sensitive
-values unwrapped. Any other target or script gets the positional arguments.
+### PowerShell text on Windows
+
+On the shell path, a Windows target gets the PowerShell text that the
+PowerShell shell of the other transports builds for the same command, script,
+or task. A shell object needs a connection, which the transport does not have,
+so `command_builders.rb` calls the class methods of `Bolt::Shell::Powershell`
+and its `Snippets` module:
+
+| What runs | Text |
+|-----------|------|
+| A command | The command with `Snippets.exit_on_failure`, which exits with the exit code of a failing native program |
+| A `.ps1` script | `Snippets.run_script`, which reports the execution policy that stops a script |
+| A `.ps1` script with `pwsh_params`, or a `.ps1` task with the `powershell` input method | `Snippets.ps_task`, which passes named parameters, with Sensitive values unwrapped |
+| A `.ps1` task with the `environment` input method | `Snippets.try_catch` |
+| Any other script or task, and a `.ps1` task that reads stdin | `execute_process`, which starts a process of its own, pipes stdin to it in the console's output encoding, with no byte order mark from a UTF-8 console, and exits with its exit code |
+
+The process of a file is its entry of the `interpreters` option or the program
+for its extension (`process_from_extension`): `ruby.exe -S` for `.rb`,
+`puppet.bat apply` for `.pp`, `powershell.exe` for `.ps1`, and `cmd.exe /c`
+for the rest. A script uses the entry only with `script_interpreter`.
+
+`Snippets.shell_init` runs before every task and before a script with
+`pwsh_params`. It adds the directories of the OpenVox agent to `PATH` and
+`RUBYLIB` and defines the functions that parse the parameters. A task also
+gets its tmpdir in `PSModulePath`, so that it finds the PowerShell modules
+among its files.
+
+The `powershell.exe` call of the transport has no `-ExecutionPolicy` argument.
+The execution policy of the machine decides whether a `.ps1` file runs, like
+with the WinRM transport. A `.ps1` task that reads stdin is the exception,
+since `process_from_extension` starts it with `-ExecutionPolicy Bypass`.
+
+The transport keeps its own text for env vars, whose names it validates, for
+run files (see Run files), and for the tmpdir and its removal.
+
+### File extensions on Windows
+
+A Windows target runs `.ps1`, `.rb`, and `.pp` files and the types that the
+`extensions` or `interpreters` option adds. The controller checks a script and
+the executable of a task before any upload, on the shell path and on the
+bolt_tasks route, with the PowerShell shell's `validate_extensions`. When the
+check fails, the Windows targets of the batch get the error that the other
+transports give, with kind `puppetlabs.tasks/task_file_error` and issue code
+`FILETYPE_ERROR`, and the POSIX targets of the batch run the file.
 
 ## Key Function Deep Dives
 
@@ -407,7 +515,7 @@ The `unwrap_bolt_tasks_stdout` method handles this:
 The shell polling loop is the heart of asynchronous command execution:
 
 **`wait_for_shell_results`** is the outer loop. It:
-1. Sleeps `POLL_INTERVAL` (1 second)
+1. Sleeps `POLL_INTERVAL_SECONDS` (1 second)
 2. Calls `shell_list` for one round of polling
 3. Calls `shell_statuses` for any targets that completed this round
 4. Tracks consecutive RPC failures (3 in a row = fail all remaining targets)
@@ -444,9 +552,9 @@ Model for why this is necessary.
 **Error classification**: Splits results into three categories:
 - **Success** (statuscode 0, or 1 when the caller passes `accept_aborted:
   true`): The agent responded. The `bolt_tasks` calls accept statuscode 1,
-  which that agent answers for a task that ran and failed, and so does the
-  ping behind `batch_connected?`. The status message of such a reply is
-  returned under `:aborted`.
+  which that agent answers for a task that ran and failed. So do the ping
+  behind `batch_connected?` and the `put` and `output` calls of the apply
+  route. The status message of such a reply is returned under `:aborted`.
 - **Agent error** (statuscode >= 2, or 1 for every other call): The action
   did not run or failed, as when an action policy denies the caller. Returned
   as failures with `bolt/choria-rpc-error`.
@@ -505,7 +613,9 @@ The shell path for task execution must handle four input methods:
   (via `envify_params`). Injected with `/usr/bin/env` on POSIX, `$env:` on
   Windows. Non-string values are JSON-serialized.
 - **`stdin`**: Arguments are JSON-serialized and piped via `printf '%s'` on
-  POSIX, PowerShell here-strings on Windows.
+  POSIX, PowerShell here-strings on Windows. On Windows the task runs in a
+  process of its own, a `.ps1` file in a new `powershell.exe`, since a script
+  cannot read stdin inside the PowerShell that runs it.
 - **`both`**: Both mechanisms are used simultaneously.
 - **`powershell`**: A `.ps1` task on Windows gets the arguments as named
   parameters, through the same snippets the WinRM transport uses
@@ -547,7 +657,7 @@ outcomes back:
 - **A logger**: the transport's own, so the library's debug and warn
   lines land in OpenBolt's log.
 - **Options** from the batch's first target (`file-transfer-timeout`,
-  `message-data-size`, `upload-batch-size`), each left to the library's
+  `message-data-size`, `upload-batch-size`), each with the transport's
   default when unset.
 
 An outcome per identity becomes a `Bolt::Result` per target, with the
@@ -580,11 +690,12 @@ one of them is set.
 
 ### Async execution to avoid DDL timeouts
 
-Both agents use asynchronous execution patterns (`bolt_tasks.run_no_wait`,
-`shell.start`) instead of synchronous calls. The bolt_tasks DDL has a
-hardcoded 60-second timeout on `run_and_wait`. The shell agent's `run` action
-has a 180-second DDL timeout. Starting asynchronously and polling avoids
-these limits entirely.
+The transport starts tasks, commands, scripts, and applies asynchronously
+(`bolt_tasks.run_no_wait`, `shell.start`, `openbolt_apply.run`) instead of
+with synchronous calls. The bolt_tasks DDL has a hardcoded 60-second timeout
+on `run_and_wait`. The shell agent's `run` action has a 180-second DDL
+timeout, and the openbolt_apply DDL has a 120-second one. Starting
+asynchronously and polling avoids these limits entirely.
 
 Synchronous `shell.run` is used for infrastructure operations (mkdir, chmod,
 upload) that complete in sub-second times, where the DDL timeout is not a
@@ -592,7 +703,7 @@ concern.
 
 ### Fixed poll interval
 
-Polling uses a fixed 1-second interval (`POLL_INTERVAL`). Exponential backoff
+Polling uses a fixed 1-second interval (`POLL_INTERVAL_SECONDS`). Exponential backoff
 would add complexity without clear benefit. Each shell poll round makes 1
 `shell.list` call, plus 1 `shell.statuses` call per 200 targets that finished
 in that round. One second provides reasonable responsiveness without
@@ -604,6 +715,7 @@ Agent selection for `run_task` is explicit via the `task-agent` config
 option (default `bolt_tasks`). There is no automatic fallback between agents.
 If the selected agent is not available on a target, that target gets a clear
 error. This is simpler and more predictable than a try-and-fallback approach.
+`task-agent` has no effect on the apply route (see apply on N targets).
 
 ### bolt_tasks route limits
 
@@ -613,9 +725,9 @@ task the agent cannot run as asked, with kind `bolt/choria-unsupported-task`
 and the hint to use the shell agent:
 
 - The `interpreters` option has an entry for the task's file type. A `.ps1`
-  task that gets its arguments as PowerShell parameters on a Windows target
-  is exempt, since it starts without the entry on the shell path and over
-  WinRM as well.
+  task on a Windows target that does not read its arguments from stdin is
+  exempt, since it starts without the entry on the shell path and over WinRM
+  as well.
 - The file list or the arguments are longer as JSON than the agent's DDL
   accepts. `ddl_input_limit` reads the limit, and a limit of 0 means none.
 - The target is a POSIX target, and the run-as user is longer than the
@@ -632,6 +744,17 @@ string. A `tmpdir` or `cleanup` that differs from its default gets the
 `choria_bolt_tasks_options` warning. An RPC error of the download or the
 start gets a sentence about the task on the OpenVox server and the hint to
 use the shell agent.
+
+The agent's `run_no_wait` action takes no environment for the task, so on
+Windows a task on this route misses 2 things that the shell path sets:
+
+- `PSModulePath` does not contain the directory with the task's files.
+- `RUBYLIB` is not set, and `PATH` gets only the `puppet\bin` directory of the
+  OpenVox agent, which the bolt_tasks agent adds itself.
+
+The bolt_tasks agent starts every `.ps1` task with `-ExecutionPolicy Bypass`.
+On the shell path, a `.ps1` task runs under the execution policy of the
+machine, unless it reads stdin (see PowerShell text on Windows).
 
 The route passes the run-as user to the agent's `run_no_wait` action as
 `run_as`, and the agent switches to the user itself. A Windows target gets
@@ -662,6 +785,16 @@ the timeout error says that the command may still be running. This does NOT
 apply to bolt_tasks (which has no kill mechanism). A bolt_tasks task that
 times out may still be running on the node, and its
 `bolt/choria-task-timeout` error says so.
+
+The `kill` action of shell agent 1.2.1 has no effect on a Windows node, since
+Ruby on Windows cannot send TERM to another process. So a job that runs past
+its timeout keeps running there. The transport sends the same request to every
+platform.
+
+On the apply route, the node stops the run itself. The supervisor of the
+openbolt_apply agent ends the helper after `apply-timeout`, with TERM and 5
+seconds later with KILL, or with `taskkill` on Windows. The target fails with
+`bolt/choria-apply-timeout`. Commands that OpenVox started can keep running.
 
 ### Job directories
 
@@ -699,10 +832,12 @@ pipeline under `sh`, since `exec` would run `printf` as its own process with
 the task input in its arguments. For such a task `shell.kill` stops only `sh`.
 On Windows the start command reads the file into memory and removes it before
 it runs the content as a script block. A script block would hide a failing
-last command from `powershell.exe`, so the content ends with
-`if (-not $?) { exit 1 }`, which keeps the exit code the command would have
-had on its own. `run_command` uploads nothing, so its command and env vars
-still go through `shell.start`.
+last command from `powershell.exe`, so the content ends with the line of
+`Snippets.exit_on_failure`, which exits with the exit code of the failing
+script or program, or with 1 when there is none. A script or task that runs in
+a process of its own exits with that process's exit code before this line.
+`run_command` uploads nothing, so its command and env vars still go through
+`shell.start`.
 
 ### Run-as on the shell path
 
@@ -719,10 +854,14 @@ password.
 
 ### Consecutive failure tracking
 
-Both polling loops (`wait_for_shell_results` and `poll_task_status`) track
-consecutive RPC failures. Three failures in a row triggers a fail-all for
-remaining targets with `bolt/choria-poll-failed`. This prevents infinite
-retry loops when the NATS broker goes down mid-operation.
+All polling loops (`wait_for_shell_results`, `poll_task_status`, and
+`Collector#collect`) track consecutive RPC failures. Three failures in a row
+triggers a fail-all for remaining targets with `bolt/choria-poll-failed`. This
+prevents infinite retry loops when the NATS broker goes down mid-operation.
+
+An apply can run for an hour, so the apply route fails a single target only
+after 3 rounds in a row without a usable reply. The other 2 loops fail a
+target at its first error.
 
 ## Scalability
 
@@ -741,25 +880,27 @@ run-on target. The single-target methods differ from a batch in 3 ways:
   the task suits the target, like it does with the other transports. A batch
   reports that as the target's result.
 - `run_script` and `run_task` raise `Bolt::Node::FileError` when a
-  preparation step fails on the node, like they do with the other transports.
-  A batch reports that as the target's result.
+  preparation step fails on the node, or when a Windows target does not
+  accept the file's extension, like they do with the other transports. A
+  batch reports that as the target's result.
 - `download` puts the file into the destination itself. A batch gives each
   target a directory of its own under the destination.
 
-### O(N) identity filter setup
+### Direct addressing
 
-MCollective's `identity_filter` method uses array set union (`|`) per call,
-making N calls O(N^2). For 10,000 targets, this is millions of operations.
-The transport sets the identity filter array directly in O(N) and
-pre-populates `@discovered_agents` with the same list to bypass broadcast
-discovery.
+The transport passes the whole list of identities to
+`client.discover(nodes: ...)` in 1 call, which is O(N) and bypasses broadcast
+discovery. MCollective's `identity_filter` method takes 1 identity per call
+and builds a new list each time, so N calls are O(N^2). For 10,000 targets,
+this is millions of operations.
 
 ### Batched polling
 
 Shell polling uses one `shell.list` call per poll round, regardless of target
 count, plus one `shell.statuses` call per 200 targets that finished in it.
 bolt_tasks polling uses one `task_status` call per round with a shared
-task_id.
+task_id. The apply route uses one `openbolt_apply.status` call per round with
+a shared job ID.
 
 ### OpenBolt concurrency vs. Choria concurrency
 
@@ -788,15 +929,20 @@ targets.
   serialized RPC calls with every distinct set of values.
 - **Shell uploads in chunks:** `upload_file_content` embeds base64 file
   content in `shell.run` commands, and the shell agent DDL caps `command` at
-  10,240 characters. So each call contains 6,000 bytes of raw content on POSIX
-  targets and 2,000 on Windows, where the PowerShell wrapper re-encodes the
-  command as UTF-16 base64, and a larger file takes 1 call per chunk.
+  10,240 characters. A file whose whole upload command fits that limit takes
+  1 call. Any other file takes 1 call per chunk of 6,000 bytes of raw content
+  on POSIX targets and 2,000 on Windows, where the PowerShell wrapper
+  re-encodes the command as UTF-16 base64.
   `run_command` sends its command and env vars in `shell.start`, so the limit
   still bounds them. The transport measures the command as the agent receives
   it (`shell_agent_command`), which on Windows is the `powershell.exe` call
   that contains it. The targets of a platform whose command is longer than
   the limit fail before anything starts, with kind
   `bolt/choria-command-too-long`.
+- **One catalog per target:** every target of an apply block has its own
+  catalog, so the apply route sends the arguments files one target after the
+  other, with at least 1 RPC call per target. The helper, the plugins, the
+  run, and the status polls go to all targets of a batch in the same calls.
 - **One publish per target:** the client publishes every request once per
   target, so a chunk to 1,000 targets leaves the controller 1,000 times.
   Uploads to a large fleet are bounded by the controller's connection to the
@@ -815,7 +961,8 @@ targets.
   replies at their wire size stay under the stall threshold, 48 targets
   at a 1 MiB limit, with no option to raise it. nats-pure's subscription
   buffer of the same size sits behind a callback that only queues
-  replies, so it is not what a fleet-wide round meets.
+  replies, so it is not what a fleet-wide round meets. The apply route
+  fetches the output of its runs from 48 targets at a time as well.
 
 ## Testing
 
@@ -830,11 +977,16 @@ targets.
 | `spec/unit/transport/choria/shell_spec.rb` | Shell execution, polling, uploads, cleanup |
 | `spec/unit/transport/choria/bolt_tasks_spec.rb` | bolt_tasks execution, polling, stdout unwrapping |
 | `spec/unit/transport/choria/file_transfer_spec.rb` | The adapter over the file_transfer client library against a stand-in for it: options, identities, outcomes to results, the connection and logger, the missing library |
+| `spec/unit/transport/choria/apply/run_spec.rb` | The job of a helper from the uploads to the cleanup, refused targets, run-as, options without effect |
+| `spec/unit/transport/choria/apply/arguments_spec.rb` | The plugin tarball and the arguments JSON of each group of targets |
+| `spec/unit/transport/choria/apply/sender_spec.rb` | Chunked upload of a job file |
+| `spec/unit/transport/choria/apply/collector_spec.rb` | Status polling, how runs end, output pages |
+| `spec/unit/transport/choria/openbolt_apply_ddl_spec.rb` | Requests that the bundled openbolt_apply DDL accepts and rejects |
 | `spec/unit/transport/choria/command_builders_spec.rb` | POSIX/Windows command generation |
 | `spec/unit/config/transport/choria_spec.rb` | Config options, defaults, validation |
 | `spec/lib/bolt_spec/choria.rb` | Shared test helpers, config file writer, stub helpers |
 | `spec/lib/bolt_spec/choria_file_transfer.rb` | The stand-in for the file_transfer client library, which the test suite does not have, with scripted outcomes |
-| `spec/integration/transport/choria_spec.rb` | The container suite: the shared transport examples plus the agent, batch, cleanup, timeout, file transfer and bolt_tasks cases, against real nodes |
+| `spec/integration/transport/choria_spec.rb` | The container suite: the shared transport examples plus the agent, batch, cleanup, timeout, file transfer, bolt_tasks, and apply cases, against real nodes |
 | `spec/Dockerfile.choria`, `spec/docker-compose.choria.yml`, `spec/fixtures/choria/` | The Choria broker and node containers, built the way the testing guide sets up a cluster, and the OpenVox server the bolt_tasks agent downloads tasks from |
 
 ### Mocking pattern
@@ -884,22 +1036,26 @@ nodes and an OpenVox server from `spec/docker-compose.choria.yml`. The image,
 `spec/Dockerfile.choria`, installs the OpenVox agent and then applies the
 Puppetfile, Hiera data and site manifest under `spec/fixtures/choria/`, the way
 the testing guide sets up a cluster. `choria_node1` and `choria_node2` have the
-shell, file_transfer and bolt_tasks agents, and `choria_node3` has only the
-agents Choria installs, for the agent error cases. `boltserver` runs the OpenVox
-server image with the fixture certificate and with `spec/fixtures/modules` as
-the modules of its production environment, which is where the bolt_tasks agent
-downloads task files from. The host connects as `bolt.mcollective`, with the
-file_transfer client library that `acceptance:choria:up` installs from the Forge
-into `spec/fixtures/choria/modules` and with certificates it signs with the
-fixture CA into `spec/fixtures/choria/ssl`. Git ignores both directories.
+shell, file_transfer, bolt_tasks, and openbolt_apply agents, and `choria_node3`
+has only the agents Choria installs, for the agent error cases. `boltserver`
+runs the OpenVox server image with the fixture certificate and with
+`spec/fixtures/modules` as the modules of its production environment, which is
+where the bolt_tasks agent downloads task files from. The host connects as
+`bolt.mcollective`, with the file_transfer client library that
+`acceptance:choria:up` installs from the Forge into
+`spec/fixtures/choria/modules` and with certificates it signs with the fixture
+CA into `spec/fixtures/choria/ssl`. Git ignores both directories.
 
 The suite runs the shared transport examples, then its own examples: a script's
 environment variables, a script of several upload commands, the `interpreters`
 and `host` options, a node without the agents, run-as, batches, `connected?`,
 `cleanup`, the shell job directories, the command and task timeouts, file
-transfers and tasks through the bolt_tasks agent. It covers Linux nodes. The shared examples write their tasks to temporary
-files, which the server does not have, so they run with `task-agent` set to
-`shell`. The bolt_tasks examples run tasks from `spec/fixtures/modules`.
+transfers, tasks through the bolt_tasks agent, and apply blocks, facts, and
+resources through the openbolt_apply agent. It covers Linux nodes. The shared
+examples write their tasks to temporary files, which the server does not have,
+so they run with `task-agent` set to `shell`. The bolt_tasks examples run tasks
+from `spec/fixtures/modules`, and the apply examples run plans from
+`spec/fixtures/choria/apply`.
 
 ```bash
 bundle exec rake acceptance:choria        # start the containers and run the suite

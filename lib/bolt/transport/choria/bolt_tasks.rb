@@ -94,11 +94,10 @@ module Bolt
         refusals = groups.each_with_object({}) do |(implementation, impl_targets), found|
           checked_targets = impl_targets
           if select_interpreter(implementation['path'], interpreters)
-            # A task that gets its arguments as named PowerShell parameters
-            # starts without the entry on the shell agent's route and over WinRM
-            # too, so the entry is no reason to refuse it there.
+            # A task like this starts without the entry on the shell agent's
+            # route and over WinRM too, so the entry is no reason to refuse it.
             checked_targets, refused_targets = impl_targets.partition do |target|
-              powershell_parameters?(target, implementation['path'], implementation['input_method'])
+              runs_in_powershell?(target, implementation['path'], implementation['input_method'])
             end
             refusal = "The interpreters option has an entry for #{File.extname(implementation['path'])} files, " \
                       "which the bolt_tasks agent cannot apply to task #{task.name}."

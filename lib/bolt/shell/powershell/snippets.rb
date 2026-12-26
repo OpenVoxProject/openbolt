@@ -41,6 +41,10 @@ module Bolt
             PS
           end
 
+          def exit_on_failure(command)
+            "#{command}\r\nif (!$?) { if($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }"
+          end
+
           def make_tmpdir(parent)
             <<~PS
             $parent = #{parent}

@@ -454,7 +454,7 @@ again only a target that lacks the agent an operation needs, so start a fresh
 ### Connectivity (no agents required)
 
 ```bash
-bolt inventory show --targets nodeA.example.com
+bolt inventory show --targets nodeA.example.com --detail
 ```
 
 This doesn't require any special agents. It should show the target config.
@@ -512,7 +512,8 @@ Expected: Both fail with `bolt/choria-agent-not-available` naming the
 
 ### bolt_tasks agent only
 
-Install `bolt_tasks` on **both nodes** (see "Installing agents" above).
+Install `bolt_tasks` on **both nodes** (see "Setting up Choria infrastructure
+via Puppet" above).
 
 **run_task with an OpenVox/Puppet Server task**
 
@@ -525,8 +526,8 @@ task from the OpenVox/Puppet Server and executes it.
 
 Note: This requires the OpenVox/Puppet Server to be accessible from the remote nodes
 at their configured `puppet_server` (default `puppet:8140`) and the task
-module to be available in the configured environment (see "Task module
-requirements" above).
+module to be available in the configured environment (see "Test inventory
+setup" above).
 
 If the OpenVox/Puppet Server isn't set up or the task isn't available, you'll see a
 `bolt/choria-rpc-error` error from `bolt_tasks.download` with code 5, saying the
@@ -728,11 +729,25 @@ Test that long-running commands are killed on timeout:
 
 ```bash
 bolt command run 'sleep 300' --targets nodeA.example.com \
-  --transport-config '{"choria": {"command-timeout": 5}}'
+  --choria-command-timeout 5
 ```
 
 Expected: Times out after ~5 seconds, kills the background process on the
-node (check debug logs for "Killed background process").
+node (check debug logs for "Killing timed-out processes on 1 target").
+
+**File extensions on a Windows node**
+
+Test that a Windows node refuses a script whose extension is not enabled.
+`winA.example.com` stands for a Windows node of the cluster:
+
+```bash
+echo '@echo hello' > /tmp/test.bat
+bolt script run /tmp/test.bat --targets winA.example.com
+```
+
+Expected: The script does not run. The error says that the `.bat` extension is
+not enabled and names `choria: extensions`. With `extensions: ['.bat']` in the
+target's `choria` config, the script prints `hello`.
 
 **Temp directory cleanup**
 
@@ -746,7 +761,7 @@ ssh nodeA.example.com 'ls /tmp/bolt-choria-* 2>/dev/null || echo "clean"'
 
 # With cleanup disabled
 bolt script run /tmp/test_script.sh --targets nodeA.example.com \
-  --transport-config '{"choria": {"cleanup": false}}' --log-level debug
+  --no-cleanup --log-level debug
 
 # Should still be there
 ssh nodeA.example.com 'ls -la /tmp/bolt-choria-*'
@@ -902,9 +917,17 @@ written. A download still works.
 
 Lower `message-data-size`, which is in kibibytes, below the minimum and above it:
 
+```yaml
+# inventory.yaml
+config:
+  transport: choria
+  choria:
+    message-data-size: 64
+```
+
 ```bash
 bolt file upload /tmp/three_mb.bin /tmp/uploaded.bin --targets nodeA.example.com \
-  --transport-config '{"choria": {"message-data-size": 64}}' --log-level debug 2>&1 | grep "bytes of data"
+  --log-level debug 2>&1 | grep "bytes of data"
 ```
 
 Expected: `Each message contains up to 65536 bytes of data`. Without the
@@ -934,7 +957,6 @@ Add `--log-level debug` to any OpenBolt command to see detailed transport traces
 - `Upload of <source> to <destination> on N nodes` (file_transfer upload start)
 - `Upload chunks go to N nodes per request` (the file_transfer upload batch size)
 - `Checking connectivity for N targets` (connectivity check)
-- `Timed out after Ns with M targets still pending, killing processes` (timeout)
 - `Killing timed-out processes on N targets` (kill start)
 
 ## Diagnostics

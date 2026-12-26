@@ -100,7 +100,9 @@ module Bolt
 
       # Groups the targets by the implementation each selects. A target
       # without a suitable implementation gets its error result instead of
-      # failing the whole batch.
+      # failing the whole batch. So does a Windows target that does not accept
+      # the extension of the implementation's file, like with the PowerShell
+      # shell.
       #
       # @param targets [Array<Bolt::Target>] Targets to run the task on
       # @param task [Bolt::Task] Task with the implementations to select from
@@ -108,15 +110,17 @@ module Bolt
       # @param callback [Proc] Called with :node_result events
       # @return [Array] 2-element array:
       #   - [Hash{Hash => Array<Bolt::Target>}] Each implementation and the targets that selected it
-      #   - [Array<Bolt::Result>] Error results for the targets without an implementation
+      #   - [Array<Bolt::Result>] Error results for the targets that cannot run the task
       def group_by_implementation(targets, task, result_opts, &callback)
         selected = {}
         failures = {}
         targets.each do |target|
-          selected[target] = select_implementation(target, task)
-        rescue Bolt::NoImplementationError => e
-          logger.debug { "No suitable implementation of #{task.name} for #{target.safe_name}" }
-          failures[target] = error_output(e.message, e.kind)
+          implementation = select_implementation(target, task)
+          Bolt::Shell::Powershell.validate_extensions(target, File.extname(implementation['path'])) if windows_target?(target)
+          selected[target] = implementation
+        rescue Bolt::NoImplementationError, Bolt::Node::FileError => e
+          logger.debug { "Not running #{task.name} on #{target.safe_name}: #{e.message}" }
+          failures[target] = error_output(e.message, e.kind, issue_code: e.issue_code)
         end
         [selected.keys.group_by { |target| selected[target] }, emit_results(failures, **result_opts, &callback)]
       end
@@ -296,12 +300,13 @@ module Bolt
         batch_connected?([target])
       end
 
-      # Raises when a preparation step failed on the node, like the other
-      # transports do, and returns the result otherwise. A batch reports
-      # that failure as the target's result.
+      # Raises when a preparation step failed on the node or a Windows target
+      # does not accept the file's extension, like the other transports do,
+      # and returns the result otherwise. A batch reports that failure as the
+      # target's result.
       def raise_file_error(result)
         error = result.error_hash
-        raise Bolt::Node::FileError, error['msg'] if error && error['kind'] == 'puppetlabs.tasks/task_file_error'
+        raise Bolt::Node::FileError.new(error['msg'], error['issue_code']) if error && error['kind'] == 'puppetlabs.tasks/task_file_error'
 
         result
       end
