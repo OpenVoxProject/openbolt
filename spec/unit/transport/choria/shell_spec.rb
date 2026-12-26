@@ -2196,6 +2196,246 @@ describe Bolt::Transport::Choria do
     end
   end
 
+  describe 'streaming' do
+    include_context 'choria multi-target'
+
+    let(:runs) { record_shell_runs }
+    let(:warnings) { [] }
+    let(:both) { %w[node1.example.com node2.example.com] }
+
+    before(:each) do
+      stub_agents([target, target2], %w[rpcutil shell])
+      allow(transport.logger).to receive(:warn) { |*args, &block| warnings << (block ? block.call : args.first) }
+    end
+
+    # Runs a command on nodes whose jobs go through the given states, and
+    # returns the value of each result with the directories it removed, and
+    # the poll requests and the printed texts in their order.
+    def run_jobs(states, stream:)
+      Bolt::Logger.stream = stream
+      runs.clear
+      warnings.clear
+      events = stub_shell_jobs(states)
+      allow(Bolt::Logger.logger(:stream)).to receive(:warn) { |text| events << text }
+      results = transport.batch_command(states.keys, 'hostname', {})
+      [[results.to_h { |result| [result.target, result.value] }, runs.dup], events]
+    end
+
+    # Runs the jobs with streaming, expects the results of a run without it,
+    # and returns the poll requests and the printed texts.
+    def stream_jobs(states)
+      without, = run_jobs(states, stream: false)
+      with, events = run_jobs(states, stream: true)
+      expect(with).to eq(without)
+      events
+    end
+
+    it 'polls with shell.list and prints nothing when streaming is disabled' do
+      _results, events = run_jobs({ target => [{ stdout: "one\n" }, { stdout: "one\n", exitcode: 0 }], target2 => [{ exitcode: 0 }] },
+                                  stream: false)
+
+      expect(events).to eq([[:list, both], [:statuses, ['node2.example.com']],
+                            [:list, ['node1.example.com']], [:statuses, ['node1.example.com']]])
+    end
+
+    it 'prints each complete line once while the jobs run and the rest when they end, with 1 shell.statuses request for each round' do
+      events = stream_jobs(target => [{ stdout: "\u00fcber\ntw" }, { stdout: "\u00fcber\ntwo\n", stderr: "oops\n" },
+                                      { stdout: "\u00fcber\ntwo\nthree", stderr: "oops\n", exitcode: 3 }],
+                           target2 => [{ stdout: "only\n", exitcode: 0 }])
+
+      expect(events).to eq([[:statuses, both],
+                            "[choria://node1.example.com] out: \u00fcber", '[choria://node2.example.com] out: only',
+                            [:statuses, ['node1.example.com']],
+                            '[choria://node1.example.com] out: two', '[choria://node1.example.com] err: oops',
+                            [:statuses, ['node1.example.com']],
+                            '[choria://node1.example.com] out: three'])
+    end
+
+    it 'prints the output of a job when it ends while more than LARGE_REPLY_BATCH_SIZE jobs run, with a warning only then, ' \
+       'and in each round once no more do' do
+      stub_const('Bolt::Transport::Choria::LARGE_REPLY_BATCH_SIZE', 1)
+      allow(Bolt::Logger).to receive(:warn_once)
+      expect(Bolt::Logger).to receive(:warn_once).once.with(
+        'choria_stream_live_limit',
+        'Live output over the Choria transport starts once at most 1 targets of a batch are still running. ' \
+        'Until then, the output of a target is printed when its command has ended.'
+      )
+
+      # A poll of as many jobs as the limit gives no warning.
+      stream_jobs(target => [{ exitcode: 0 }])
+      events = stream_jobs(target => [{ stdout: "a\n" }, { stdout: "a\nb", exitcode: 0 }],
+                           target2 => [{ stdout: "c\n" }, { stdout: "c\n" }, { stdout: "c\nd\ne" }, { stdout: "c\nd\ne", exitcode: 0 }])
+
+      expect(events).to eq([[:list, both],
+                            [:list, both], [:statuses, ['node1.example.com']],
+                            "[choria://node1.example.com] out: a\n[choria://node1.example.com] out: b",
+                            [:statuses, ['node2.example.com']],
+                            "[choria://node2.example.com] out: c\n[choria://node2.example.com] out: d",
+                            [:statuses, ['node2.example.com']],
+                            '[choria://node2.example.com] out: e'])
+    end
+
+    it 'asks again for a job that stopped but has no exit code yet' do
+      (results,), events = run_jobs({ target => [{ status: 'stopped', stdout: "one\ntw" }, { stdout: "one\ntwo", exitcode: 0 }] },
+                                    stream: true)
+
+      expect(results[target]).to include('stdout' => "one\ntwo", 'exit_code' => 0)
+      expect(events).to eq([[:statuses, ['node1.example.com']], '[choria://node1.example.com] out: one',
+                            [:statuses, ['node1.example.com']], '[choria://node1.example.com] out: two'])
+    end
+
+    it 'reports a job that failed like without streaming, with its output' do
+      events = stream_jobs(target => [{ stdout: "one\n" }, { status: 'failed', stdout: "one\n", stderr: 'no space left' }])
+
+      expect(events).to eq([[:statuses, ['node1.example.com']], '[choria://node1.example.com] out: one',
+                            [:statuses, ['node1.example.com']], '[choria://node1.example.com] err: no space left'])
+    end
+
+    # Runs 2 jobs where node1 gives the reply to the first shell.statuses request, and expects the
+    # results of a run without streaming, the rest of the output when each job ends, and 1 warning.
+    def expect_live_output_to_stop(reply, error)
+      events = stream_jobs(target => [{ stdout: "a\n", replies: { statuses: reply } }, { stdout: "a\nb\n", exitcode: 0 }],
+                           target2 => [{ stdout: "c\n" }, { stdout: "c\nd\n", exitcode: 0 }])
+
+      expect(events).to eq([[:statuses, both], '[choria://node2.example.com] out: c',
+                            [:list, both], [:statuses, both],
+                            "[choria://node1.example.com] out: a\n[choria://node1.example.com] out: b",
+                            '[choria://node2.example.com] out: d'])
+      expect(warnings).to eq(["Live output stopped, since the output so far could not be fetched from 1 target (#{error}). " \
+                              'The rest of the output is printed as each target finishes.'])
+    end
+
+    it 'stops live output when a target does not answer, polls with shell.list, and prints the rest when each job ends, ' \
+       'or the unfinished last line when the target no longer answers at all' do
+      expect_live_output_to_stop(nil, 'No response from choria://node1.example.com for shell.statuses')
+
+      events = stream_jobs(target => [{ stdout: "a\nb" }, { replies: { list: nil, statuses: nil } }])
+      expect(events).to eq([[:statuses, ['node1.example.com']], '[choria://node1.example.com] out: a',
+                            [:statuses, ['node1.example.com']], [:list, ['node1.example.com']], '[choria://node1.example.com] out: b'])
+    end
+
+    it 'stops live output when a target answers with an error, like the one for output that ends inside a character' do
+      reply = make_rpc_result(sender: target, statuscode: 1, statusmsg: 'Cannot decode output', data: {})
+
+      expect_live_output_to_stop(reply, 'shell.statuses on choria://node1.example.com returned RPC error: Cannot decode output (code 1)')
+    end
+
+    it 'stops live output when a reply does not have the job' do
+      expect_live_output_to_stop(make_rpc_result(sender: target, data: { statuses: {} }),
+                                 'shell.statuses on choria://node1.example.com did not include handle 00000001-0000-4000-8000-000000000000')
+    end
+
+    it 'leaves it to shell.list to fail a job that the node no longer has or cannot read, in the round in which the other job ends' do
+      unreadable = 'invalid value for Integer(): ""'
+      list_replies = { 'No such file or directory' => make_shell_list_result(target, 'other'),
+                       unreadable => make_rpc_result(sender: target, statuscode: 5, statusmsg: unreadable) }
+
+      list_replies.each do |error, list_reply|
+        entry = { '00000001-0000-4000-8000-000000000000' => { 'status' => 'error', 'error' => error } }
+        replies = { list: list_reply, statuses: make_rpc_result(sender: target, data: { statuses: entry }) }
+        events = stream_jobs(target => [{ replies: replies }], target2 => [{}, { stdout: 'ok', exitcode: 0 }])
+
+        expect(events).to eq([[:statuses, both], [:list, both], [:statuses, ['node2.example.com']], '[choria://node2.example.com] out: ok'])
+      end
+    end
+
+    it 'goes on with shell.list after a stream round whose request fails, and does not count that round as a failed poll' do
+      failed = { replies: { list: :failed, statuses: :failed } }
+
+      events = stream_jobs(target => [failed, { stdout: "a\n", exitcode: 0 }])
+      expect(events).to eq([[:statuses, ['node1.example.com']], [:list, ['node1.example.com']], [:statuses, ['node1.example.com']],
+                            '[choria://node1.example.com] out: a'])
+
+      events = stream_jobs(target => [failed])
+      expect(events.map(&:first)).to eq(%i[statuses list list list])
+      expect(warnings.grep(/Live output stopped/).size).to eq(1)
+    end
+
+    it 'does not time out a job that ended while a round waited for a reply that is too large to arrive' do
+      [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria command-timeout], 20) }
+      too_large = { replies: { statuses: nil } }
+
+      events = stream_jobs(target => ([too_large] * 14) + [{ exitcode: 0, **too_large }],
+                           target2 => ([{}] * 14) + [{ stdout: 'ok', exitcode: 0 }])
+
+      expect(events).to eq([[:statuses, both], [:list, both], [:statuses, both], '[choria://node2.example.com] out: ok'])
+    end
+
+    context 'with a lot of output' do
+      let(:two_mib) { "#{'x' * ((2 * 1_048_576) - 1)}\n" }
+
+      it 'stops live output after a round with more than 4 MiB of stdout and stderr, and prints the rest when each job ends' do
+        events = stream_jobs(target => [{ stdout: two_mib }, { stdout: "#{two_mib}a" }, { stdout: "#{two_mib}a\nb", exitcode: 0 }],
+                             target2 => [{ stderr: two_mib }, { stderr: two_mib }, { stderr: "#{two_mib}c", exitcode: 0 }])
+
+        expect(events.grep(Array)).to eq([[:statuses, both], [:statuses, both], [:list, both], [:statuses, both]])
+        expect(events.last(2)).to eq(["[choria://node1.example.com] out: a\n[choria://node1.example.com] out: b",
+                                      '[choria://node2.example.com] err: c'])
+        expect(warnings).to eq(['Live output stopped, since the targets have printed more than 4 MiB so far, which would be fetched ' \
+                                'again every second. The rest of the output is printed as each target finishes.'])
+      end
+
+      it 'logs no warning about a round with that much output when every job has ended in it' do
+        events = stream_jobs(target => [{ stdout: two_mib * 3, exitcode: 0 }])
+
+        expect(events.grep(Array)).to eq([[:statuses, ['node1.example.com']]])
+        expect(warnings).to be_empty
+      end
+    end
+
+    it 'polls with shell.list in the last round, so a node that does not answer it fails with the same error as without streaming' do
+      [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria command-timeout], 2) }
+
+      events = stream_jobs(target => [{ stdout: "a\n" }], target2 => [{ stdout: "b\n" }, { replies: { list: nil, statuses: nil } }])
+
+      expect(events).to eq([[:statuses, both], '[choria://node1.example.com] out: a', '[choria://node2.example.com] out: b', [:list, both]])
+    end
+
+    it 'prints the unfinished last line of a job at its timeout, like a prompt, and reports the same timeout error as without streaming' do
+      inventory.set_config(target, %w[choria command-timeout], 2)
+      states = { target => [{ stdout: "step 1\nPassword: " }] }
+
+      expect(stream_jobs(states)).to eq([[:statuses, ['node1.example.com']], '[choria://node1.example.com] out: step 1',
+                                         [:list, ['node1.example.com']], '[choria://node1.example.com] out: Password: '])
+      (results,), = run_jobs(states, stream: true)
+      expect(results[target]['_error']).to include('kind' => 'bolt/choria-command-timeout')
+    end
+
+    it 'does not print the noexec message, like the Bash shell' do
+      stub_const('Bolt::Transport::Choria::LARGE_REPLY_BATCH_SIZE', 1)
+      noexec = { stderr: "Permission denied\n", exitcode: 126 }
+
+      events = stream_jobs(target => [noexec], target2 => [noexec])
+
+      expect(events.grep(String)).to eq(['[choria://node1.example.com] err: Permission denied',
+                                         '[choria://node2.example.com] err: Permission denied'])
+    end
+
+    it 'adds the noexec message to the result of a job that ends in a stream round, and does not print it' do
+      (results,), events = run_jobs({ target => [{ stderr: "Permission denied\n", exitcode: 126 }] }, stream: true)
+
+      expect(results[target]['stderr']).to eq("Permission denied\n#{Bolt::Shell::Bash::NOEXEC_HINT}")
+      expect(events).to eq([[:statuses, ['node1.example.com']], '[choria://node1.example.com] err: Permission denied'])
+    end
+  end
+
+  describe 'streaming a script' do
+    include_context 'choria multi-target'
+    include_context 'choria script file stubs'
+
+    it 'prints the output of the script and nothing of its staging' do
+      stub_agents(target, %w[rpcutil shell])
+      printed = []
+      allow(Bolt::Logger.logger(:stream)).to receive(:warn) { |text| printed << text }
+      stub_shell_run(stdout: 'staged', stderr: 'staged')
+      stub_shell_jobs(target => [{ stdout: "script\n", exitcode: 0 }])
+      Bolt::Logger.stream = true
+
+      expect(transport.batch_script([target], script_path, []).first.value['stdout']).to eq("script\n")
+      expect(printed).to eq(['[choria://node1.example.com] out: script'])
+    end
+  end
+
   describe '#kill_timed_out_processes' do
     before(:each) { transport.configure_client(target) }
 
@@ -2268,7 +2508,7 @@ describe Bolt::Transport::Choria do
         'The shell agent cannot always stop a command, so it may still be running.'
     end
 
-    # The job keeps running, and the clock passes the deadline after the second poll
+    # The job keeps running, and the clock passes the deadline before the second poll, which is the last round
     before(:each) do
       stub_agents([target], %w[rpcutil shell])
       record_shell_runs

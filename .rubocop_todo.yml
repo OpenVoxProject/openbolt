@@ -410,8 +410,8 @@ RSpec/ExpectInHook:
     - 'bolt-modules/boltlib/spec/functions/background_spec.rb'
     - 'bolt-modules/boltlib/spec/functions/parallelize_spec.rb'
     - 'spec/bolt_spec/run_spec.rb'
-    - 'spec/integration/logging_spec.rb'
     - 'spec/integration/modules/write_file_spec.rb'
+    - 'spec/shared_examples/streaming_output.rb'
     - 'spec/unit/cli_spec.rb'
 
 # Offense count: 354

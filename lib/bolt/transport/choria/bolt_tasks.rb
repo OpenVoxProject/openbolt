@@ -275,15 +275,19 @@ module Bolt
       end
 
       # Poll bolt_tasks.task_status until all targets complete or timeout.
+      # With streaming enabled, each round prints what the tasks have added
+      # to their output.
       #
       # @param task_ids [Hash{Bolt::Target => String}] The task ID of each target that started
       # @param task [Bolt::Task] Task being polled (used for error messages)
       # @param timeout [Numeric] Maximum seconds to wait for all targets
       # @return [Hash{Bolt::Target => Hash}] Output hash for every target (success and error)
       def poll_task_status(task_ids, task, timeout)
+        streamer = OutputStreamer.new if Bolt::Logger.stream
         poll_result = poll_with_retries(task_ids, timeout, 'bolt_tasks.task_status') do |remaining|
-          task_status_round(remaining)
+          task_status_round(remaining, streamer)
         end
+        task_ids.each_key { |target| streamer&.print_unfinished(target) }
 
         remaining_errors = poll_result[:remaining].each_key.with_object({}) do |target, errors|
           errors[target] = error_output("Task #{task.name} timed out after #{timeout} seconds on #{target.safe_name}. " \
@@ -300,9 +304,10 @@ module Bolt
       # again.
       #
       # @param remaining [Hash{Bolt::Target => String}] Targets still running, mapped to their task ID
+      # @param streamer [OutputStreamer, nil] Prints the output, or nil when streaming is disabled
       # @return [Hash] The round for poll_with_retries, { rpc_failed: true } or
       #   { rpc_failed: false, done: {target => output_hash} }
-      def task_status_round(remaining)
+      def task_status_round(remaining, streamer)
         done = {}
         remaining.keys.group_by { |target| remaining[target] }.each do |task_id, id_targets|
           logger.debug { "Fetching the status of task #{task_id} from #{target_count(id_targets)}" }
@@ -330,6 +335,7 @@ module Bolt
                                           'bolt/choria-rpc-error')
               next
             end
+            streamer&.print(target, printable_task_stdout(data), data[:stderr], ended: data[:completed])
             next unless data[:completed]
 
             done[target] = extract_task_output(data, target)
@@ -348,6 +354,26 @@ module Bolt
         exitcode = exitcode_from(data[:exitcode], target, 'task')
         output(stdout: unwrap_bolt_tasks_stdout(data[:stdout]),
                stderr: data[:stderr], exitcode: exitcode)
+      end
+
+      # The stdout of a task to print when it is streamed. The agent returns
+      # text as {"_output": text} and a JSON object as that object, which it
+      # recognizes only once the object is complete. So stdout that starts
+      # like an object waits until the task has completed. Otherwise the start
+      # of an object would be printed as text, and then the whole object.
+      # Stdout that is only whitespace waits too, since an object can still
+      # follow it.
+      #
+      # @param data [Hash] Task_status response data with :stdout and :completed keys
+      # @return [String] The text or the JSON object the task has printed, or an empty string when it has to wait
+      def printable_task_stdout(data)
+        # A wrapper error is a JSON string and not output of the task.
+        return '' if data[:stdout].start_with?('"')
+
+        stdout = unwrap_bolt_tasks_stdout(data[:stdout])
+        object = Bolt::Result.parse_hash(stdout)
+        stdout = object['_output'] if object&.keys == ['_output'] && object['_output'].is_a?(String)
+        data[:completed] || !stdout.match?(/\A\s*(\{|\z)/) ? stdout : ''
       end
 
       # Build a file spec hash for the bolt_tasks download action. Computes

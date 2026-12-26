@@ -18,8 +18,8 @@ module Bolt
 
           # Polls the status of the job until each run has ended or the
           # timeout has passed, and then fetches the output of each run that
-          # ended with an exit code. Every target is in exactly one of :outputs
-          # and :failures.
+          # ended with an exit code. With streaming enabled, it prints that
+          # output. Every target is in exactly one of :outputs and :failures.
           #
           # @param targets [Array<Bolt::Target>] The targets whose run was started
           # @param job [String] The job
@@ -87,6 +87,8 @@ module Bolt
             end
 
             outputs, fetch_failures = fetch_output(ended, job)
+            streamer = OutputStreamer.new if Bolt::Logger.stream
+            outputs.each { |target, output| streamer&.print(target, output[:stdout], output[:stderr], ended: true) }
             { outputs: outputs, failures: failures.merge(fetch_failures), timed_out: timed_out, unknown: unknown }
           end
 
@@ -102,10 +104,7 @@ module Bolt
           def fetch_output(ended, job)
             content = ended.keys.to_h { |target| [target, { 'stdout' => ''.b, 'stderr' => ''.b }] }
             failures = {}
-            # At the default page size, the replies of one round of 48 targets stay
-            # under 3/4 of the 64 MiB that the broker buffers for a connection.
-            # The file transfer library downloads in rounds of the same size.
-            ended.keys.each_slice(48).with_index(1) do |group, round|
+            ended.keys.each_slice(LARGE_REPLY_BATCH_SIZE).with_index(1) do |group, round|
               { 'stdout' => :stdout_size, 'stderr' => :stderr_size }.each do |stream, size_key|
                 0.step(by: @message_data_bytes) do |offset|
                   pending = group.select { |target| !failures.key?(target) && ended[target][size_key] > offset }

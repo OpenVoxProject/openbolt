@@ -25,6 +25,12 @@ module Bolt
       # limit at a few thousand targets.
       SHELL_STATUSES_BATCH_SIZE = 200
 
+      # The most output in bytes that the replies of 1 stream round may add up
+      # to. Every round, 1 each second, fetches the whole output so far again,
+      # so with more than this the broker would be busy with it until the jobs
+      # end.
+      STREAM_ROUND_MAX_BYTES = 4 * BROKER_MESSAGE_BYTES
+
       # Bytes of file content per upload command, for a file that does not
       # fit in 1 command. The shell DDL caps a command at 10,240 characters
       # and the content goes in as base64. On Windows the PowerShell wrapper
@@ -619,12 +625,36 @@ module Bolt
       # shell_statuses, kill timed-out processes, and then remove the job
       # directories the shell agent keeps for the jobs that finished.
       #
+      # With streaming enabled, the output of a job is printed when it ends,
+      # and in each round while at most LARGE_REPLY_BATCH_SIZE jobs run.
+      # Streaming must never cause a failure, so a stream round fails no
+      # target and never counts as a failed poll. When one has a problem,
+      # shell_list takes over for the rest of the poll. The last round is
+      # never a stream round, since shell_list could not take over from it.
+      #
       # @param pending [Hash{Bolt::Target => Hash}] Targets to poll, each mapped to { handle: uuid_string }
       # @param timeout [Numeric] Maximum seconds to wait before killing remaining processes
       # @return [Hash{Bolt::Target => Hash}] Output hash for every target (success and error)
       def wait_for_shell_results(pending, timeout)
         finished_jobs = {}
-        poll_result = poll_with_retries(pending, timeout, 'shell.list') do |remaining|
+        streamer = OutputStreamer.new if Bolt::Logger.stream
+        live = !streamer.nil?
+        if live && pending.size > LARGE_REPLY_BATCH_SIZE
+          Bolt::Logger.warn_once('choria_stream_live_limit',
+                                 "Live output over the Choria transport starts once at most #{LARGE_REPLY_BATCH_SIZE} targets of a " \
+                                 'batch are still running. Until then, the output of a target is printed when its command has ended.')
+        end
+        poll_result = poll_with_retries(pending, timeout, 'shell.list') do |remaining, last_round|
+          if live && !last_round && remaining.size <= LARGE_REPLY_BATCH_SIZE
+            round, problem = shell_stream_round(remaining, streamer)
+            finished_jobs.merge!(remaining.slice(*round[:done].keys))
+            if problem
+              logger.warn { "Live output stopped, since #{problem}. The rest of the output is printed as each target finishes." }
+              live = false
+            end
+            next round
+          end
+
           finished, failed, rpc_failed = shell_list(remaining)
           next { rpc_failed: true } if rpc_failed
 
@@ -632,11 +662,14 @@ module Bolt
           done = failed
           unless finished.empty?
             logger.debug { "Fetching output from #{target_count(finished)}" }
-            done.merge!(shell_statuses(finished))
+            outputs = shell_statuses(finished)
+            outputs.each { |target, output| streamer&.print(target, output[:stdout], output[:stderr], ended: true) }
+            done.merge!(outputs)
           end
 
           { rpc_failed: false, done: done }
         end
+        pending.each_key { |target| streamer&.print_unfinished(target) }
 
         remaining_errors = {}
         unless poll_result[:remaining].empty?
@@ -654,6 +687,11 @@ module Bolt
         end
 
         results = poll_result[:completed].merge(remaining_errors)
+        # The noexec hint is only for the result, like with the Bash shell, so
+        # it is added after all output has been printed.
+        results.each do |target, output|
+          output[:stderr] += Bolt::Shell::Bash::NOEXEC_HINT if output[:exitcode] == 126 && !windows_target?(target)
+        end
         # A job that timed out, or whose node stopped answering, may still be
         # running, so its directory stays
         remove_job_dirs(finished_jobs)
@@ -712,6 +750,52 @@ module Bolt
         [finished, failed, false]
       end
 
+      # One round of shell.statuses in place of shell.list, which prints the
+      # new output of every job. The reply for a finished job has all of its
+      # output, so no second request fetches it.
+      #
+      # @param remaining [Hash{Bolt::Target => Hash}] Targets still pending, each mapped to
+      #   { handle: uuid_string }
+      # @param streamer [OutputStreamer] Prints the output
+      # @return [Array] 2-element array:
+      #   - round [Hash] The round for poll_with_retries, { rpc_failed: false, done: {target => output_hash} },
+      #     where done has every target whose process finished. A request that fails is reported in problem
+      #     and not in rpc_failed.
+      #   - problem [String, nil] Why the next round must not be a stream round, as the words that follow
+      #     "since", or nil when it can be one
+      def shell_stream_round(remaining, streamer)
+        response = shell_statuses_request(remaining)
+        done = {}
+        unanswered = response[:errors]
+        output_bytes = 0
+
+        response[:responded].each do |target, data|
+          handle = remaining[target][:handle]
+          job = data&.dig(:statuses, handle)
+          status = job&.dig('status')&.to_s
+          logger.debug { "Handle #{handle} on #{target.safe_name} has the status #{status} in the shell.statuses reply" }
+          if job.nil? || status == 'error'
+            unanswered[target] = shell_job_output(target, handle, data)
+            next
+          end
+
+          output_bytes += job['stdout'].bytesize + job['stderr'].bytesize
+          # The agent reads the exit code before the status, so a job that
+          # stops in between has none yet. The next round asks for it again.
+          ended = status == 'failed' || (status == 'stopped' && !job['exitcode'].nil?)
+          streamer.print(target, job['stdout'], job['stderr'], ended: ended)
+          done[target] = shell_job_output(target, handle, data) if ended
+        end
+
+        problem = if unanswered.any?
+                    "the output so far could not be fetched from #{target_count(unanswered)} (#{unanswered.values.first[:error]})"
+                  elsif output_bytes > STREAM_ROUND_MAX_BYTES && done.size < remaining.size
+                    "the targets have printed more than #{STREAM_ROUND_MAX_BYTES / 1024 / 1024} MiB so far, which would be " \
+                      'fetched again every second'
+                  end
+        [{ rpc_failed: false, done: done }, problem]
+      end
+
       # Fetch stdout/stderr/exitcode from completed targets via the
       # shell.statuses RPC action, SHELL_STATUSES_BATCH_SIZE targets per call.
       #
@@ -723,65 +807,31 @@ module Bolt
         end
       end
 
+      # The shell.statuses request for the jobs of the given targets.
+      #
+      # @param targets [Hash{Bolt::Target => Hash}] Targets mapped to { handle: uuid_string }
+      # @return [Hash] The return value of rpc_request
+      def shell_statuses_request(targets)
+        logger.debug { "Fetching shell.statuses for #{target_count(targets)}" }
+        rpc_request('shell', targets.keys, 'shell.statuses') do |client|
+          client.statuses(handles: targets.values.map { |state| state[:handle] })
+        end
+      end
+
       # One shell.statuses call for the given targets.
       #
       # @param targets [Hash{Bolt::Target => Hash}] Completed targets mapped to { handle: uuid_string }
       # @return [Hash{Bolt::Target => Hash}] Output hash for each target
       def shell_statuses_batch(targets)
-        handles = targets.transform_values { |data| data[:handle] }
-        logger.debug { "Fetching shell.statuses for #{target_count(targets)}" }
-
         results = {}
-        response = rpc_request('shell', targets.keys, 'shell.statuses') do |client|
-          client.statuses(handles: handles.values)
-        end
+        response = shell_statuses_request(targets)
 
         response[:errors].each do |target, fail_output|
           results[target] = fail_output
         end
 
         response[:responded].each do |target, data|
-          statuses = data&.dig(:statuses)
-          handle = handles[target]
-
-          unless statuses
-            results[target] = error_output(
-              "shell.statuses on #{target.safe_name} returned no data",
-              'bolt/choria-missing-data'
-            )
-            next
-          end
-
-          status_data = statuses[handle]
-          unless status_data
-            results[target] = error_output(
-              "shell.statuses on #{target.safe_name} did not include handle #{handle}",
-              'bolt/choria-missing-data'
-            )
-            next
-          end
-
-          status = status_data['status']&.to_s
-          stdout = status_data['stdout']
-          stderr = status_data['stderr']
-          error_msg = status_data['error']
-
-          if status == 'error'
-            results[target] = error_output(
-              "Handle #{handle} not found on #{target.safe_name}: #{error_msg}",
-              'bolt/choria-handle-not-found'
-            )
-          elsif status == 'failed'
-            results[target] = error_output(
-              "Process failed on #{target.safe_name}: #{stderr}",
-              'bolt/choria-process-failed',
-              stdout: stdout, stderr: stderr
-            )
-          else
-            exitcode = exitcode_from(status_data['exitcode'], target, 'shell.statuses')
-            stderr = "#{stderr}#{Bolt::Shell::Bash::NOEXEC_HINT}" if exitcode == 126 && !windows_target?(target)
-            results[target] = output(stdout: stdout, stderr: stderr, exitcode: exitcode)
-          end
+          results[target] = shell_job_output(target, targets[target][:handle], data)
         end
 
         results
@@ -796,6 +846,51 @@ module Bolt
           )
         end
         results
+      end
+
+      # The output hash of a finished job from the reply to shell.statuses.
+      #
+      # @param target [Bolt::Target] The target that answered
+      # @param handle [String] The handle of the job
+      # @param data [Hash, nil] The data of the reply
+      # @return [Hash] Output hash from output() or error_output()
+      def shell_job_output(target, handle, data)
+        statuses = data&.dig(:statuses)
+        unless statuses
+          return error_output(
+            "shell.statuses on #{target.safe_name} returned no data",
+            'bolt/choria-missing-data'
+          )
+        end
+
+        status_data = statuses[handle]
+        unless status_data
+          return error_output(
+            "shell.statuses on #{target.safe_name} did not include handle #{handle}",
+            'bolt/choria-missing-data'
+          )
+        end
+
+        status = status_data['status']&.to_s
+        stdout = status_data['stdout']
+        stderr = status_data['stderr']
+        error_msg = status_data['error']
+
+        if status == 'error'
+          error_output(
+            "Handle #{handle} not found on #{target.safe_name}: #{error_msg}",
+            'bolt/choria-handle-not-found'
+          )
+        elsif status == 'failed'
+          error_output(
+            "Process failed on #{target.safe_name}: #{stderr}",
+            'bolt/choria-process-failed',
+            stdout: stdout, stderr: stderr
+          )
+        else
+          exitcode = exitcode_from(status_data['exitcode'], target, 'shell.statuses')
+          output(stdout: stdout, stderr: stderr, exitcode: exitcode)
+        end
       end
 
       # Kill processes on timed-out targets. Sequential because each target

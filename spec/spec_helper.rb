@@ -85,6 +85,7 @@ RSpec.configure do |config|
   config.after :each do
     Bolt::Logger.stream    = nil
     Bolt::Logger.analytics = nil
+    Bolt::Logger.instance_variable_set(:@stream_logger, nil)
     YARD::Registry.clear if defined?(YARD::Registry)
     FileUtils.rm_rf(@default_project_dir)
   end
