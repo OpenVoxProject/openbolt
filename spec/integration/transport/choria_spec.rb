@@ -1,12 +1,8 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
-require 'bolt_spec/choria'
-require 'bolt_spec/files'
-require 'bolt_spec/integration'
+require 'bolt_spec/choria_acceptance'
 require 'bolt_spec/pal'
-require 'bolt_spec/project'
-require 'bolt_spec/task'
 require 'bolt/executor'
 require 'bolt/inventory'
 require 'bolt/transport/choria'
@@ -21,63 +17,17 @@ require 'shared_examples/transport'
 # shell, file_transfer, bolt_tasks, and openbolt_apply agents, and choria_node3 has only the ones Choria installs.
 # boltserver is the OpenVox server the bolt_tasks agent downloads the fixture modules' tasks from.
 describe Bolt::Transport::Choria do
-  include BoltSpec::Choria
-  include BoltSpec::Files
-  include BoltSpec::Task
+  include_context 'choria acceptance'
 
-  # MCollective loads the config once per process, so the first example's file serves them all
-  let(:client_config) do
-    # The transport loads the file_transfer client library from this libdir.
-    # BOLT_CHORIA_FILE_TRANSFER_LIBDIR points it at the files directory of an
-    # agent checkout instead.
-    libdir = ENV.fetch('BOLT_CHORIA_FILE_TRANSFER_LIBDIR') do
-      File.expand_path('../../fixtures/choria/modules/mcollective_agent_file_transfer/files', __dir__)
-    end
-    write_choria_config(collectives: 'mcollective', main_collective: 'mcollective', connector: 'nats',
-                        securityprovider: 'choria', identity: 'bolt.mcollective', libdir: libdir, loglevel: 'warn')
-  end
-  let(:client_ssl_dir) { File.expand_path('../../fixtures/choria/ssl/bolt.mcollective', __dir__) }
-  let(:transport_config) do
-    {
-      'config-file' => client_config.path,
-      'brokers' => 'localhost:4222',
-      'mcollective-certname' => 'bolt.mcollective',
-      'ssl-ca' => File.expand_path('../../fixtures/ssl/ca.pem', __dir__),
-      'ssl-cert' => File.join(client_ssl_dir, 'cert.pem'),
-      'ssl-key' => File.join(client_ssl_dir, 'key.pem'),
-      # The shared examples write their tasks to temporary files, which the server doesn't have
-      'task-agent' => 'shell',
-      # The examples with a node that never answers wait this long
-      'rpc-timeout' => 10
-    }
-  end
-  let(:inventory) { Bolt::Inventory.empty }
-  let(:transport) { :choria }
   let(:os_context) { posix_context }
   let(:target) { choria_target('choria_node1') }
   let(:second_target) { choria_target('choria_node2') }
   let(:target_without_agents) { choria_target('choria_node3') }
   let(:missing_target) { choria_target('choria_missing') }
-  # The shared examples call the transport runner. As a let it is 1 instance per example,
-  # so the nodes are discovered once
-  let(:runner) { Bolt::Transport::Choria.new }
-
-  after { client_config.close! }
-
-  def choria_target(identity)
-    node = inventory.get_target("choria://#{identity}")
-    inventory.set_config(node, 'choria', transport_config)
-    node
-  end
 
   def missing_agent_error(agent, hint = nil)
     { 'kind' => 'bolt/choria-agent-not-available',
       'msg' => ["The '#{agent}' agent is not available on choria://choria_node3.", hint].compact.join(' ') }
-  end
-
-  # Returns the list that gets every text that streaming prints
-  def record_streamed_output
-    [].tap { |printed| allow(Bolt::Logger.logger(:stream)).to receive(:warn) { |text| printed << text } }
   end
 
   include_examples 'transport api'
@@ -657,21 +607,7 @@ describe Bolt::Transport::Choria do
   end
 
   context 'with the openbolt_apply agent' do
-    include BoltSpec::Integration
-    include BoltSpec::Project
-
     let(:job_root) { '/opt/puppetlabs/mcollective/openbolt_apply-jobs' }
-
-    # Runs a plan of the choria_apply fixture module through the CLI, with the Choria config above
-    # and the changes in config
-    def run_apply_plan(plan, targets, params: {}, config: {}, flags: [])
-      project_config = { 'modulepath' => [fixtures_path('choria', 'apply')] }
-      project_inventory = { 'config' => { 'choria' => transport_config.merge(config) } }
-      with_project(config: project_config, inventory: project_inventory) do |project|
-        run_cli_json(['plan', 'run', "choria_apply::#{plan}", '--targets', targets.map(&:name).join(','),
-                      '--params', JSON.generate(params), *flags], project: project)
-      end
-    end
 
     # The names of the job directories on the node. Their root exists once the node had its first job
     def job_directories(node)
