@@ -14,6 +14,9 @@ module Bolt
       BOLT_SCRIPT_TASK = Struct.new(:name).new('bolt_shim::script').freeze
       BOLT_UPLOAD_TASK = Struct.new(:name).new('bolt_shim::upload').freeze
       POSITION_KEYS = %w[file line].freeze
+      # The parameters that the apply_catalog task of the apply_helpers module
+      # declares. The orchestrator fails a run that has any other parameter.
+      APPLY_CATALOG_PARAMETERS = %w[catalog plugins apply_settings].freeze
 
       attr_writer :plan_context
 
@@ -251,6 +254,13 @@ module Bolt
 
       def batch_task(targets, task, arguments, options = {}, position = [], &callback)
         callback ||= proc {}
+        # OpenBolt's own copy of the task takes more parameters than the copy
+        # of the apply_helpers module, which is the one that a pcp target runs.
+        if task.name == 'apply_helpers::apply_catalog'
+          arguments = arguments.select do |name, _value|
+            name.start_with?('_') || APPLY_CATALOG_PARAMETERS.include?(name)
+          end
+        end
         results = run_task_job(targets, task, arguments, options, position, &callback)
         results.each do |result|
           callback.call(type: :node_result, result: result)
