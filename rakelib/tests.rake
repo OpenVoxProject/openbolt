@@ -89,6 +89,11 @@ begin
     end
 
     desc ''
+    RSpec::Core::RakeTask.new(:choria_windows_transport) do |t|
+      t.pattern = "spec/integration/transport/choria_windows_spec.rb"
+    end
+
+    desc ''
     RSpec::Core::RakeTask.new(:docker_transport) do |t|
       t.pattern = "spec/integration/transport/docker_spec.rb"
     end

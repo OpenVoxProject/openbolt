@@ -624,7 +624,7 @@ describe Bolt::Transport::Choria do
     end
 
     it 'gets a resource from every node' do
-      results = run_apply_plan('resources', [target, second_target])
+      results = run_apply_plan('resources', [target, second_target], params: { 'path' => '/etc/hostname' })
 
       expect(results).to all(include('status' => 'success',
                                      'value' => { 'resources' => [include('type' => 'File', 'title' => '/etc/hostname')] }))
@@ -647,7 +647,8 @@ describe Bolt::Transport::Choria do
     it 'fails a run past apply-timeout and removes its job directory also when cleanup is off' do
       jobs_before = job_directories(target)
       # The node takes 5 seconds or a little more to stop the run, and the cleanup waits rpc-timeout for that
-      results = run_apply_plan('sleep', [target], config: { 'apply-timeout' => 5, 'cleanup' => false, 'rpc-timeout' => 30 })
+      results = run_apply_plan('sleep', [target], params: { 'command' => '/usr/bin/sleep 60' },
+                                                  config: { 'apply-timeout' => 5, 'cleanup' => false, 'rpc-timeout' => 30 })
 
       expect(results).to contain_exactly(
         include('status' => 'failure', 'value' => include('_error' => include('kind' => 'bolt/choria-apply-timeout')))
