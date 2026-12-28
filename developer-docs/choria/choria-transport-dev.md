@@ -878,7 +878,9 @@ platform.
 On the apply route, the node stops the run itself. The supervisor of the
 openbolt_apply agent ends the helper after `apply-timeout`, with TERM and 5
 seconds later with KILL, or with `taskkill` on Windows. The target fails with
-`bolt/choria-apply-timeout`. Commands that OpenVox started can keep running.
+`bolt/choria-apply-timeout`. On a POSIX node, commands that OpenVox started
+can keep running, because each runs in a session of its own. On Windows,
+`taskkill` ends them with the helper.
 
 ### Job directories
 
@@ -1080,7 +1082,9 @@ targets.
 | `spec/unit/config/transport/choria_spec.rb` | Config options, defaults, validation |
 | `spec/lib/bolt_spec/choria.rb` | Shared test helpers, config file writer, stub helpers |
 | `spec/lib/bolt_spec/choria_file_transfer.rb` | The stand-in for the file_transfer client library, which the test suite does not have, with scripted outcomes |
+| `spec/lib/bolt_spec/choria_acceptance.rb` | The `choria acceptance` shared context of the container suite and the Windows suite: the client config, the transport, the targets, and the helpers of their examples |
 | `spec/integration/transport/choria_spec.rb` | The container suite: the shared transport and streaming examples plus the agent, batch, cleanup, timeout, streaming, file transfer, bolt_tasks, and apply cases, against real nodes |
+| `spec/integration/transport/choria_windows_spec.rb` | The Windows suite: the shared transport examples plus the command, script, task, file extension, run-as, cleanup, timeout, streaming, file transfer, and apply cases, against a Windows node |
 | `spec/Dockerfile.choria`, `spec/docker-compose.choria.yml`, `spec/fixtures/choria/` | The Choria broker and node containers, built the way the testing guide sets up a cluster, and the OpenVox server the bolt_tasks agent downloads tasks from |
 
 ### Mocking pattern
@@ -1164,3 +1168,75 @@ bundle exec rake acceptance:choria:down   # remove the containers, certificates 
 a file_transfer agent checkout instead of the installed module. The nodes keep
 the Forge release the image installs. CI runs the suite in the
 `choria_transport` job of `.github/workflows/tests.yaml`.
+
+### Windows node
+
+`spec/integration/transport/choria_windows_spec.rb` runs against a Windows node
+named `choria_windows`. The node is the machine that runs the suite, and the
+Choria broker runs on it as well. `acceptance:choria:windows:up` sets the
+machine up in these steps:
+
+1. Install the OpenVox agent from its MSI, with the agent service disabled.
+2. Build `choria.exe` from the go-choria repository, since Choria publishes no
+   Windows download.
+3. Sign certificates for the node and for `bolt.mcollective` with the fixture
+   CA. The broker and the server share the node's certificate.
+4. Apply the Puppetfile, Hiera data, and site manifest under
+   `spec/fixtures/choria/` with `puppet apply`, like the container image does.
+   `data/nodes/choria_windows.yaml` contains the values that differ on Windows.
+5. Copy the file_transfer module, which the Puppetfile installed in step 4,
+   into `spec/fixtures/choria/modules` for its client library.
+6. Start the broker as a background process on `127.0.0.1:4222`.
+7. Create and start the `choria-server` service. It runs as LocalSystem, like
+   the service that Choria's own MSI installs.
+8. Check with `choria ping` that the shell, bolt_tasks, file_transfer, and
+   openbolt_apply agents answer.
+
+The suite runs the shared transport examples and its own examples: a script's
+environment variables and merged output, the exit code of a failing command
+and of a failing task, a script of several upload commands,
+the `interpreters` and `extensions` options, the named parameters of a script
+and of a task, run-as, `connected?`, `cleanup` with the access list of the
+tmpdir, the shell job directories, the command and task timeouts, streaming,
+file transfers, and apply blocks, facts, and resources through the
+openbolt_apply agent. Every task runs through the shell agent, with
+`task-agent` set to `shell`. The apply examples run the same plans as the
+container suite.
+
+```bash
+bundle exec rake acceptance:choria:windows        # set the node up and run the suite
+bundle exec rake acceptance:choria:windows:up     # set the node up
+bundle exec rake ci:choria_windows_transport      # run the suite
+bundle exec rake acceptance:choria:windows:logs   # print the broker and server logs
+bundle exec rake acceptance:choria:windows:down   # uninstall the agent and remove the node
+```
+
+Run the tasks from an elevated shell with `git`, `curl`, `openssl`, and Go 1.26
+on the PATH. `up` stops on a machine that already has an OpenVox agent or
+Choria, because `down` removes both with their data. `down` does nothing on a
+machine that `up` has not set up. While the node is up, any local process can
+run commands on the machine as LocalSystem through it, since the broker
+listens on `127.0.0.1`, the private key of the fixture CA is in the
+repository, and the fixture's policy allows every caller. The tasks are
+written for the CI job, whose runner is discarded afterward, so run them
+elsewhere only on a machine that is discarded afterward too.
+
+The OpenVox agent version and the go-choria tag are set at the top of the
+`windows` namespace in `rakelib/acceptance.rake`. The MSI, the go-choria clone,
+and `choria.exe` are in `spec/fixtures/choria/windows`, which Git ignores. CI
+runs the suite in the `choria_transport_windows` job of
+`.github/workflows/tests.yaml` and caches `choria.exe`.
+
+The suite has 4 limits:
+
+- It has no OpenVox server, which runs only on Linux, so it does not cover the
+  bolt_tasks route or the shared streaming examples, whose task runs through
+  that route.
+- The controller runs on the node's machine. The Choria client refuses to
+  connect as root, and Ruby reports the user ID 0 for every user on Windows, so
+  1 line of the spec's setup reports another user ID.
+- It has 1 node, so it has no examples with 2 nodes or with a node without the
+  agents.
+- A job past its timeout keeps running on Windows (see
+  [Kill on timeout](#kill-on-timeout)), so the timeout examples check the error
+  only.

@@ -407,8 +407,7 @@ agent (see [Phase 5](#phase-5-full-plan-support)).
 **Windows.** The DDL and protocol are platform neutral. Running a Ruby
 script as an external agent needs a launcher on Windows, which the module
 ships as `file_transfer.bat`, and the last component of a destination is
-held to Windows name rules. The agent has not yet been run on a Windows
-node.
+held to Windows name rules.
 
 ### Configuration
 
@@ -543,7 +542,6 @@ agent fails with a message that names it and the OpenVox agent.
 
 - Plan support in the Foreman integration, once the plugins gain plan
   execution after Phase 5.
-- A run of the file_transfer agent on a Windows Choria server.
 - A Choria agent that installs the OpenVox agent, if users need `apply_prep`
   to do that: a POSIX shell external agent named `openvox_bootstrap` with one
   hardcoded install action and a status action. It has to reach the node
