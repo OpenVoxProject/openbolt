@@ -22,7 +22,7 @@ which Choria agents are available on the remote nodes:
 
 | Phase | Agents Required | Capabilities Added |
 |-------|----------------|-------------------|
-| Phase 1 | bolt_tasks (ships with Choria+Puppet) | `run_task` (OpenVox/Puppet Server tasks only) |
+| Phase 1 | bolt_tasks (separate install) | `run_task` (OpenVox/Puppet Server tasks only) |
 | Phase 2 | shell >= 1.2.1 (separate install) | `run_command`, `run_script`, `run_task` (local tasks) |
 | Phase 3 | bolt_tasks (shell optional for local tasks) | [foreman_openbolt](https://github.com/overlookinfra/foreman_openbolt) and [smart_proxy_openbolt](https://github.com/overlookinfra/smart_proxy_openbolt) run tasks over the Choria transport |
 | Phase 4 | file_transfer >= 1.1.0 (separate install) | `upload`, `download` (any size, chunked) |
@@ -548,7 +548,3 @@ agent fails with a message that names it and the OpenVox agent.
   to do that: a POSIX shell external agent named `openvox_bootstrap` with one
   hardcoded install action and a status action. It has to reach the node
   outside Puppet, and Choria's Ruby agents have to follow the install.
-- A Choria broker setting for the NATS payload limit, which needs an
-  upstream change. NATS allows up to 8MB, which would cut the chunk count
-  up to eightfold, and the client library's one limit constant would follow
-  it.

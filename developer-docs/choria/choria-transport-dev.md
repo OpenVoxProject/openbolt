@@ -59,9 +59,10 @@ gem, which provides `MCollective::RPC::Client`. Despite the MCollective name
 
 - **rpcutil**: Built into every Choria node. Provides `ping` and
   `agent_inventory` (what agents are installed).
-- **bolt_tasks**: Ships with Puppet-enabled Choria setups. Downloads task files
-  from an OpenVox/Puppet Server and executes them. Can only run tasks, not arbitrary
-  commands.
+- **bolt_tasks**: A separate plugin (the `choria-mcollective_agent_bolt_tasks`
+  module on the Puppet Forge), which Choria does not install by default.
+  Downloads task files from an OpenVox/Puppet Server and executes them. Can
+  only run tasks, not arbitrary commands.
 - **shell**: A separate plugin
   ([choria-plugins/shell-agent](https://github.com/choria-plugins/shell-agent)).
   Provides synchronous (`run`) and asynchronous (`start`/`list`/`statuses`/`kill`)
