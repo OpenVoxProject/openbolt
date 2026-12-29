@@ -406,8 +406,17 @@ option says, since the `cleanup` action stops a helper that still runs. When
 no reply shows that a run has ended, the directory stays and OpenBolt logs a
 warning that names it.
 
-The `tmpdir` option and an `interpreters` entry for `.rb` files have no effect
-on the route and get the `choria_apply_options` warning.
+A `tmpdir` option that differs from its default goes to the node as the
+`tmpdir` input of `run`. The agent sets the temporary directory variables of
+the helper's environment to it, so the helper and the commands that it runs
+keep their temporary files there. The directory has to exist on the node. On a
+node where it does not exist, the `run` request fails. The default sends no
+`tmpdir`. A `tmpdir` that is missing or not an absolute path fails each target
+before the first `put`, like it fails a script.
+
+An `interpreters` entry for `.rb` files has no effect on the route and gets the
+`choria_apply_options` warning. The agent runs the helper with the Ruby of the
+OpenVox agent.
 
 ## Platform Support
 

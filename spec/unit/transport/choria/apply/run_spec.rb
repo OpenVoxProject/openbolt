@@ -83,7 +83,7 @@ describe Bolt::Transport::Choria::Apply::Run do
       expect([first_job, clients - first_job]).to eq([12, 10])
     end
 
-    it 'starts 1 run with apply-timeout as its timeout on the targets that got all 3 files' do
+    it 'starts 1 run with apply-timeout as its timeout and without tmpdir, which has its default, on the targets that got all 3 files' do
       inventory.set_config(target, %w[choria apply-timeout], 900)
       refused = make_rpc_result(sender: target2, statuscode: 1, statusmsg: 'The job directory is full')
       requests = stub_apply_job(target => { stdout: report }, target2 => { replies: { put: refused } })
@@ -248,23 +248,47 @@ describe Bolt::Transport::Choria::Apply::Run do
     end
   end
 
-  describe 'the options it cannot apply' do
-    let(:warning) do
-      'The tmpdir option and an interpreters entry for .rb files have no effect on an apply block, apply_prep, or get_resources ' \
-        'over the Choria transport. The openbolt_apply Choria agent keeps their files in its own job directory and runs them ' \
-        'with the Ruby of the OpenVox agent.'
+  describe 'the tmpdir option' do
+    it 'goes as the user wrote it into the run request to every target, without a warning' do
+      [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria tmpdir], '/var/tmp') }
+      requests = stub_apply_job(target => { stdout: report }, target2 => { stdout: report })
+      expect(Bolt::Logger).not_to receive(:warn_once)
+
+      results = transport.batch_task([target, target2], task, arguments)
+
+      expect(requests.select { |request| request[:action] == :run })
+        .to eq([{ job: job, timeout: 3600, tmpdir: '/var/tmp', action: :run, identities: %w[node1.example.com node2.example.com] }])
+      expect(results.count(&:ok?)).to eq(2)
     end
 
-    { 'tmpdir' => '/var/tmp', 'interpreters' => { '.rb' => '/usr/bin/ruby' } }.each do |option, value|
-      it "warns once that tmpdir and an interpreters entry for .rb files have no effect, and runs the job, when #{option} is set" do
-        [target, target2].each { |each_target| inventory.set_config(each_target, ['choria', option], value) }
-        stub_apply_job(target => { stdout: report }, target2 => { stdout: report })
-        expect(Bolt::Logger).to receive(:warn_once).with('choria_apply_options', warning)
+    it 'fails every target with the error of a script and sends no request when it is not an absolute path' do
+      [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria tmpdir], 'reltmp') }
+      requests = stub_apply_job(target => { stdout: report }, target2 => { stdout: report })
+      events = []
 
-        results = transport.batch_task([target, target2], task, arguments)
+      results = transport.batch_task([target, target2], task, arguments) { |event| events << event }
 
-        expect(results.count(&:ok?)).to eq(2)
-      end
+      expect(requests).to be_empty
+      expect(results.map(&:target)).to contain_exactly(target, target2)
+      expect(results.map(&:error_hash))
+        .to all(include('kind' => 'bolt/validation-error', 'msg' => "Choria tmpdir must be an absolute path, got 'reltmp'"))
+      expect(events.select { |event| event[:type] == :node_result }.map { |event| event[:result].target }).to contain_exactly(target, target2)
+    end
+  end
+
+  describe 'the options it cannot apply' do
+    it 'warns once that an interpreters entry for .rb files has no effect, and runs the job' do
+      [target, target2].each { |each_target| inventory.set_config(each_target, %w[choria interpreters], { '.rb' => '/usr/bin/ruby' }) }
+      stub_apply_job(target => { stdout: report }, target2 => { stdout: report })
+      expect(Bolt::Logger).to receive(:warn_once).with(
+        'choria_apply_options',
+        'An interpreters entry for .rb files has no effect on an apply block, apply_prep, or get_resources over the Choria ' \
+        'transport. The openbolt_apply Choria agent runs them with the Ruby of the OpenVox agent.'
+      )
+
+      results = transport.batch_task([target, target2], task, arguments)
+
+      expect(results.count(&:ok?)).to eq(2)
     end
 
     it 'does not warn with the default tmpdir and an interpreters entry for another extension' do

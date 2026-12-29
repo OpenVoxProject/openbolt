@@ -149,6 +149,14 @@ action "run", :description => "Start the job's helper under a supervisor that st
         :type        => :integer,
         :optional    => false
 
+  input :tmpdir,
+        :prompt      => "Temporary directory",
+        :description => "An existing directory, as an absolute path, that the helper and the commands it runs use for temporary files",
+        :type        => :string,
+        :validation  => '\A(/|[A-Za-z]:[\\\\/])[^\x00]*\z',
+        :maxlength   => 4096,
+        :optional    => true
+
   output :started,
          :description => "Unix time at which the supervisor was started",
          :type        => "integer",
