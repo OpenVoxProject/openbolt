@@ -300,7 +300,8 @@ describe Bolt::Transport::Choria do
         transport.batch_command([target], 'hostname', {})
         expect(captured_cmd).to start_with('powershell.exe -NoProfile -NonInteractive -EncodedCommand ')
         script = Base64.decode64(captured_cmd.split.last).force_encoding('UTF-16LE').encode('UTF-8')
-        expect(script).to eq("hostname\r\nif (!$?) { if($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }")
+        expect(script).to eq("$ProgressPreference = 'SilentlyContinue'\n" \
+                             "hostname\r\nif (!$?) { if($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }")
       end
 
       it 'starts the command on each platform of a batch in the form of that platform and returns both results' do
@@ -1039,15 +1040,20 @@ describe Bolt::Transport::Choria do
         expect(results.first.value['stdout']).to eq('hello')
         scripts = run_commands.map { |command| Base64.decode64(command.split.last).force_encoding('UTF-16LE').encode('UTF-8') }
         expect(scripts).to match([
-                                   transport.make_tmpdir_command(target, 'C:\Windows\Temp\bolt-choria-test-uuid'),
-                                   a_string_starting_with("[IO.File]::WriteAllBytes('C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.rb', "),
-                                   a_string_starting_with("[IO.File]::WriteAllBytes('C:\\Windows\\Temp\\bolt-choria-test-uuid\\bolt_run.ps1', "),
+                                   "$ProgressPreference = 'SilentlyContinue'\n" \
+                                   "#{transport.make_tmpdir_command(target, 'C:\Windows\Temp\bolt-choria-test-uuid')}",
+                                   a_string_starting_with("$ProgressPreference = 'SilentlyContinue'\n" \
+                                                          "[IO.File]::WriteAllBytes('C:\\Windows\\Temp\\bolt-choria-test-uuid\\test_script.rb', "),
+                                   a_string_starting_with("$ProgressPreference = 'SilentlyContinue'\n" \
+                                                          "[IO.File]::WriteAllBytes('C:\\Windows\\Temp\\bolt-choria-test-uuid\\bolt_run.ps1', "),
+                                   "$ProgressPreference = 'SilentlyContinue'\n" \
                                    "Remove-Item -LiteralPath 'C:\\Windows\\Temp\\bolt-choria-test-uuid' -Recurse -Force"
                                  ])
         process = Bolt::Shell::Powershell.execute_process('ruby.exe', ['-S', '"C:\Windows\Temp\bolt-choria-test-uuid\test_script.rb"', '"x y"'])
         expect(uploaded_files(run_commands)['C:\Windows\Temp\bolt-choria-test-uuid\bolt_run.ps1'])
           .to eq(Bolt::Shell::Powershell::Snippets.exit_on_failure(process))
-        expect(start_script).to eq("$boltRunFile = 'C:\\Windows\\Temp\\bolt-choria-test-uuid\\bolt_run.ps1'; " \
+        expect(start_script).to eq("$ProgressPreference = 'SilentlyContinue'\n" \
+                                   "$boltRunFile = 'C:\\Windows\\Temp\\bolt-choria-test-uuid\\bolt_run.ps1'; " \
                                    '$boltRunScript = [IO.File]::ReadAllText($boltRunFile); ' \
                                    'Remove-Item -LiteralPath $boltRunFile -Force; & ([ScriptBlock]::Create($boltRunScript))')
       end
@@ -1516,7 +1522,8 @@ describe Bolt::Transport::Choria do
       results = transport.batch_task([target2, target], stdin_and_env_task, { 'a;b' => 'value' })
 
       expect(results.map { |result| result.error_hash['kind'] }).to eq(['bolt/invalid-env-var-name'] * 2)
-      expect(runs.last(2)).to contain_exactly(["Remove-Item -LiteralPath 'C:\\Windows\\Temp\\bolt-choria-test-uuid' -Recurse -Force",
+      expect(runs.last(2)).to contain_exactly(["$ProgressPreference = 'SilentlyContinue'\n" \
+                                               "Remove-Item -LiteralPath 'C:\\Windows\\Temp\\bolt-choria-test-uuid' -Recurse -Force",
                                                ['node2.example.com']],
                                               ['rm -rf -- /tmp/bolt-choria-test-uuid', ['node1.example.com']])
     end
@@ -1869,7 +1876,9 @@ describe Bolt::Transport::Choria do
         transport.upload_file_content([target], 'abcdef', 'C:\temp\file')
 
         expect(scripts).to eq([
+                                "$ProgressPreference = 'SilentlyContinue'\n" \
                                 "[IO.File]::WriteAllBytes('C:\\temp\\file', [Convert]::FromBase64String('YWJjZA=='))",
+                                "$ProgressPreference = 'SilentlyContinue'\n" \
                                 "$bytes = [Convert]::FromBase64String('ZWY='); $stream = [IO.File]::Open('C:\\temp\\file', 'Append', 'Write'); " \
                                 'try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Close() }'
                               ])
@@ -1997,7 +2006,8 @@ describe Bolt::Transport::Choria do
 
         transport.cleanup_tmpdir([target], 'C:\Windows\Temp\bolt-choria-test-uuid')
 
-        expect(scripts).to eq(["Remove-Item -LiteralPath 'C:\\Windows\\Temp\\bolt-choria-test-uuid' -Recurse -Force"])
+        expect(scripts).to eq(["$ProgressPreference = 'SilentlyContinue'\n" \
+                               "Remove-Item -LiteralPath 'C:\\Windows\\Temp\\bolt-choria-test-uuid' -Recurse -Force"])
       end
 
       it 'refuses to delete a backslash path whose last part does not start with bolt-choria-' do
@@ -2638,7 +2648,8 @@ describe Bolt::Transport::Choria do
       transport.batch_command([target, target2], 'hostname', {})
 
       script = Base64.decode64(removals.first.last.split.last).force_encoding('UTF-16LE').encode('UTF-8')
-      expect(script).to eq("foreach ($path in @('C:/ProgramData/mcollective-shell/#{handle}', " \
+      expect(script).to eq("$ProgressPreference = 'SilentlyContinue'\n" \
+                           "foreach ($path in @('C:/ProgramData/mcollective-shell/#{handle}', " \
                            "'C:/ProgramData/mcollective-shell/#{handle2}')) { if (Test-Path -LiteralPath $path) " \
                            '{ Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop } }')
     end
