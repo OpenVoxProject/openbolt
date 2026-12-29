@@ -6,7 +6,7 @@ module Bolt
       AGENT_MIN_VERSIONS = {
         'shell' => '1.2.1',
         'file_transfer' => '1.1.0',
-        'openbolt_apply' => '1.0.0'
+        'openbolt_apply' => '1.1.0'
       }.freeze
 
       # Discover agents and detect OS on targets via two batched RPC calls

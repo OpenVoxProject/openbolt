@@ -81,7 +81,7 @@ gem, which provides `MCollective::RPC::Client`. Despite the MCollective name
   ([overlookinfra/openbolt_apply-agent](https://github.com/overlookinfra/openbolt_apply-agent)),
   a Choria external agent written in Ruby. Provides `put`, `run`, `status`,
   `output`, and `cleanup` to run the helper scripts behind apply blocks,
-  `apply_prep`, and `get_resources`. Version 1.0.0+ required. It runs on the
+  `apply_prep`, and `get_resources`. Version 1.1.0+ required. It runs on the
   Ruby of the OpenVox agent. Its semantics and its own specs live in that
   repository. The controller needs no part of the module.
 

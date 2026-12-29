@@ -26,7 +26,7 @@ which Choria agents are available on the remote nodes:
 | Phase 2 | shell >= 1.2.1 (separate install) | `run_command`, `run_script`, `run_task` (local tasks) |
 | Phase 3 | bolt_tasks (shell optional for local tasks) | [foreman_openbolt](https://github.com/overlookinfra/foreman_openbolt) and [smart_proxy_openbolt](https://github.com/overlookinfra/smart_proxy_openbolt) run tasks over the Choria transport |
 | Phase 4 | file_transfer >= 1.1.0 (separate install) | `upload`, `download` (any size, chunked) |
-| Phase 5 | openbolt_apply >= 1.0.0 (separate install) | Apply blocks, `apply_prep`, `get_resources`, and with them full plan support |
+| Phase 5 | openbolt_apply >= 1.1.0 (separate install) | Apply blocks, `apply_prep`, `get_resources`, and with them full plan support |
 
 ---
 
