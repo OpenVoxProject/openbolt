@@ -1,0 +1,10 @@
+---
+# The Windows node, which runs on the same machine as its broker
+
+# Choria has no package repository for Windows
+choria::manage_package_repo: false
+
+# Hiera merges this hash with the one in common.yaml
+choria::server_config:
+  plugin.choria.ssldir: C:/ProgramData/PuppetLabs/puppet/etc/ssl
+  plugin.choria.middleware_hosts: "127.0.0.1:4222"

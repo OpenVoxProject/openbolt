@@ -7,8 +7,9 @@ The Linux cases of this guide also run on their own against containers:
 `bundle exec rake acceptance:choria` starts a broker, 3 nodes and an OpenVox
 server and runs `spec/integration/transport/choria_spec.rb` against them (see the
 Container suite section of [choria-transport-dev.md](choria-transport-dev.md)).
-This guide is for a cluster set up by hand, and for Windows nodes, which the
-containers do not cover.
+A CI job runs Windows cases against a Windows node (see the
+[Windows node](choria-transport-dev.md#windows-node) section of the same file).
+This guide is for a cluster set up by hand.
 
 For configuration reference, see the
 [Choria transport user guide](https://docs.openvoxproject.org/openbolt/latest/choria-transport.html).
