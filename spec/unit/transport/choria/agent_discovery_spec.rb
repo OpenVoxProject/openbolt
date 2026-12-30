@@ -59,12 +59,12 @@ describe Bolt::Transport::Choria do
       expect(transport.has_agent?(target2, 'file_transfer')).to be true
     end
 
-    it 'excludes an openbolt_apply agent below 1.0.0 and keeps one at it' do
+    it 'excludes an openbolt_apply agent below 1.1.0, which does not take the tmpdir input, and keeps one at it' do
       result = make_rpc_result(sender: target, data: {
-                                 agents: [{ 'agent' => 'openbolt_apply', 'version' => '0.9.0' }]
+                                 agents: [{ 'agent' => 'openbolt_apply', 'version' => '1.0.1' }]
                                })
       result2 = make_rpc_result(sender: target2, data: {
-                                  agents: [{ 'agent' => 'openbolt_apply', 'version' => '1.0.0' }]
+                                  agents: [{ 'agent' => 'openbolt_apply', 'version' => '1.1.0' }]
                                 })
 
       fact_results = [make_rpc_result(sender: target, data: { value: 'RedHat' }),

@@ -30,17 +30,20 @@ module Bolt
             capable, results = @transport.prepare_targets(targets, 'openbolt_apply', result_opts, hint: hint, &callback)
             return results if capable.empty?
 
+            tmpdir_results = @transport.tmpdir_errors(capable, result_opts, &callback)
+            return results + tmpdir_results if tmpdir_results.any?
+
             job = SecureRandom.hex(8)
             @transport.logger.debug { "Running #{task.name} as job #{job} on #{@transport.target_count(capable)}" }
 
             first_target = capable.first
             user = capable.filter_map { |target| @transport.run_as_user(target, options[:run_as]) }.first
             helper_path = @transport.select_implementation(first_target, task)['path']
-            if @transport.tmpdir_set?(first_target) || @transport.select_interpreter(helper_path, first_target.options['interpreters'])
+            if @transport.select_interpreter(helper_path, first_target.options['interpreters'])
               Bolt::Logger.warn_once('choria_apply_options',
-                                     'The tmpdir option and an interpreters entry for .rb files have no effect on an apply block, ' \
-                                     'apply_prep, or get_resources over the Choria transport. The openbolt_apply Choria agent keeps ' \
-                                     'their files in its own job directory and runs them with the Ruby of the OpenVox agent.')
+                                     'An interpreters entry for .rb files has no effect on an apply block, apply_prep, or ' \
+                                     'get_resources over the Choria transport. The openbolt_apply Choria agent runs them with ' \
+                                     'the Ruby of the OpenVox agent.')
             end
             if user
               Bolt::Logger.warn_once('choria_apply_run_as',
@@ -49,6 +52,10 @@ module Bolt
                                      "which is root, and not as '#{user}'.")
             end
             apply_timeout = first_target.options['apply-timeout']
+            run_inputs = { job: job, timeout: apply_timeout }
+            # The default, /tmp, is not a directory on a Windows node, so it
+            # stays out of the request.
+            run_inputs[:tmpdir] = first_target.options['tmpdir'] if @transport.tmpdir_set?(first_target)
             message_data_bytes = first_target.options['message-data-size'] * 1024
             sender = Sender.new(@transport, message_data_bytes: message_data_bytes,
                                             upload_batch_size: first_target.options['upload-batch-size'])
@@ -86,7 +93,7 @@ module Bolt
               unless pending.empty?
                 @transport.logger.debug { "Starting job #{job} on #{@transport.target_count(pending)}" }
                 response = @transport.rpc_request('openbolt_apply', pending, 'openbolt_apply.run') do |client|
-                  client.run(job: job, timeout: apply_timeout)
+                  client.run(**run_inputs)
                 end
                 run_failures = response[:errors]
               end

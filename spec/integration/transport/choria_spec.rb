@@ -805,6 +805,26 @@ describe Bolt::Transport::Choria do
         expect(results).to all(include('status' => 'success'))
         expect(file_digests).to eq([Digest::SHA256.hexdigest(content)] * 2)
       end
+
+      it 'gives the commands of the apply the tmpdir option as their TMPDIR' do
+        results = run_apply_plan('tmpdir', [target], params: { 'path' => path }, config: { 'tmpdir' => '/var/tmp' })
+
+        expect(results).to contain_exactly(include('status' => 'success'))
+        expect(runner.run_command(target, "cat #{path}")['stdout']).to eq('/var/tmp')
+      end
+
+      it 'fails the run on a node where the tmpdir option names no directory' do
+        jobs_before = job_directories(target)
+        missing = "/tmp/choria-apply-missing-#{SecureRandom.hex(4)}"
+        results = run_apply_plan('file', [target], params: { 'path' => path, 'content' => "applied\n" }, config: { 'tmpdir' => missing })
+
+        expect(results).to contain_exactly(
+          include('status' => 'failure',
+                  'value' => include('_error' => include('msg' => include("The tmpdir #{missing} is not a directory on this node, so the job "))))
+        )
+        # The job directory of a failed run request stays on the node, since the run may have started
+        (job_directories(target) - jobs_before).each { |job| runner.run_command(target, "rm -rf #{File.join(job_root, job)}") }
+      end
     end
   end
 end

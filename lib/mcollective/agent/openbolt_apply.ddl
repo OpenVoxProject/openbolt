@@ -2,7 +2,7 @@ metadata :name        => "openbolt_apply",
          :description => "Runs apply blocks from OpenBolt plans",
          :author      => "Overlook InfraTech",
          :license     => "Apache-2.0",
-         :version     => "1.0.0",
+         :version     => "1.1.0",
          :url         => "https://github.com/overlookinfra/openbolt_apply-agent",
          :provider    => "external",
          :timeout     => 120
@@ -148,6 +148,14 @@ action "run", :description => "Start the job's helper under a supervisor that st
         :description => "Seconds the helper may run before the supervisor stops it, at least 1 and at most 2147483647",
         :type        => :integer,
         :optional    => false
+
+  input :tmpdir,
+        :prompt      => "Temporary directory",
+        :description => "An existing directory, as an absolute path, that the helper and the commands it runs use for temporary files",
+        :type        => :string,
+        :validation  => '\A(/|[A-Za-z]:[\\\\/])[^\x00]*\z',
+        :maxlength   => 4096,
+        :optional    => true
 
   output :started,
          :description => "Unix time at which the supervisor was started",
