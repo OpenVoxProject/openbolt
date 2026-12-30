@@ -88,7 +88,7 @@ module Bolt
           end
 
           if opts['brokers']
-            brokers = Array(opts['brokers']).map { |broker| broker.include?(':') ? broker : "#{broker}:4222" }
+            brokers = Array(opts['brokers']).flat_map { |entry| entry.split(',') }.map { |broker| broker.include?(':') ? broker : "#{broker}:4222" }
             config.pluginconf['choria.middleware_hosts'] = brokers.join(',')
             logger.debug { "Choria brokers overridden: #{brokers.join(', ')}" }
           end

@@ -101,6 +101,15 @@ describe Bolt::Transport::Choria do
       expect(mc_config.pluginconf['choria.middleware_hosts']).to eq('broker1:4222')
     end
 
+    it 'gives each broker of a comma-separated string its port' do
+      inventory.set_config(target, %w[choria brokers], 'broker1,broker2:5222')
+
+      transport.configure_client(target)
+
+      mc_config = MCollective::Config.instance
+      expect(mc_config.pluginconf['choria.middleware_hosts']).to eq('broker1:4222,broker2:5222')
+    end
+
     it 'applies TLS overrides to pluginconf' do
       ca = Tempfile.new('ca.pem')
       cert = Tempfile.new('cert.pem')
