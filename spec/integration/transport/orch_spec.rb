@@ -4,6 +4,7 @@ require 'spec_helper'
 require 'bolt_spec/files'
 require 'bolt_spec/sensitive'
 require 'bolt_spec/task'
+require 'bolt/applicator'
 require 'bolt/transport/orch'
 require 'bolt/plan_result'
 require 'bolt/inventory'
@@ -316,6 +317,30 @@ describe Bolt::Transport::Orch, orchestrator: true do
       expect(node_results[1].value).to eq('_output' => 'goodbye')
       expect(node_results[0]).to be_success
       expect(node_results[1]).to be_success
+    end
+
+    it "sends the apply task only the parameters that the apply_helpers module declares" do
+      apply_task = Bolt::Applicator.new(inventory, nil, nil, nil, nil, nil, nil, 2, {}).catalog_apply_task
+      declared = { 'catalog' => { 'resources' => [] },
+                   'plugins' => 'plugins.tar.gz',
+                   'apply_settings' => { 'show_diff' => true } }
+      arguments = declared.merge('bolt_builtin_content' => ['/opt/puppetlabs/bolt/modules'],
+                                 '_task' => apply_task.name,
+                                 '_noop' => true)
+      expect(mock_client).to receive(:run_task)
+        .with(hash_including(task: apply_task.name, noop: true, params: declared))
+        .and_return(results)
+
+      orch.batch_task(targets, apply_task, arguments)
+    end
+
+    it "sends every parameter of a task that is not the apply task" do
+      arguments = { 'message' => 'hello', 'count' => 2 }
+      expect(mock_client).to receive(:run_task)
+        .with(hash_including(params: arguments))
+        .and_return(results)
+
+      orch.batch_task(targets, mtask, arguments)
     end
 
     context 'when running in a plan' do
