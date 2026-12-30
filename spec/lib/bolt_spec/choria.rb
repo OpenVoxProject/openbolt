@@ -341,6 +341,7 @@ module BoltSpec
       commands.each_with_object({}) do |command, files|
         if command.start_with?('powershell.exe ')
           script = Base64.decode64(command.split.last).force_encoding('UTF-16LE').encode('UTF-8')
+          script = script.delete_prefix("$ProgressPreference = 'SilentlyContinue'\n")
           if (write = script.match(/\A\[IO\.File\]::WriteAllBytes\('(.*)', \[Convert\]::FromBase64String\('(.*)'\)\)\z/))
             files[write[1].gsub("''", "'")] = Base64.decode64(write[2])
           elsif (append = script.match(/FromBase64String\('(.*?)'\); \$stream = \[IO\.File\]::Open\('(.*)', 'Append', 'Write'\)/))

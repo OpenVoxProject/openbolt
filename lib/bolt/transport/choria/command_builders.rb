@@ -244,12 +244,16 @@ module Bolt
       # Wrap a PowerShell script for execution via shell agent. Uses
       # -EncodedCommand with Base64-encoded UTF-16LE (the encoding
       # Microsoft requires for -EncodedCommand) to avoid all quoting
-      # issues with cmd.exe and PowerShell metacharacters.
+      # issues with cmd.exe and PowerShell metacharacters. With an
+      # encoded command and a redirected stderr, Windows PowerShell
+      # writes progress records to stderr as CLIXML, so the script
+      # first turns them off.
       #
       # @param script [String] PowerShell script to encode and wrap
       # @return [String] powershell.exe command with -EncodedCommand
       def powershell_cmd(script)
-        "powershell.exe -NoProfile -NonInteractive -EncodedCommand #{Base64.strict_encode64(script.encode('UTF-16LE'))}"
+        quiet_script = "$ProgressPreference = 'SilentlyContinue'\n#{script}"
+        "powershell.exe -NoProfile -NonInteractive -EncodedCommand #{Base64.strict_encode64(quiet_script.encode('UTF-16LE'))}"
       end
 
       # The command as the shell agent's run and start actions get it, which

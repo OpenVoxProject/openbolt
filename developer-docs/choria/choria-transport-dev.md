@@ -422,7 +422,8 @@ OS is detected during agent discovery via the `os.family` fact.
   `[Convert]::FromBase64String` for uploads, `New-Item` for temp dirs with an
   ACL that leaves them open only to the agent's account and the
   Administrators group, `powershell.exe -EncodedCommand` for every command
-  that the shell agent gets
+  that the shell agent gets, with progress records turned off, since Windows
+  PowerShell would write them to stderr as CLIXML
 
 `select_implementation` in `choria.rb` picks `.ps1` task files for Windows
 targets and `.sh` for POSIX, supporting mixed-platform batches.

@@ -327,7 +327,13 @@ describe 'Bolt::Transport::Choria command builders' do
         expect(cmd).to start_with('powershell.exe -NoProfile -NonInteractive -EncodedCommand ')
         encoded_part = cmd.split('-EncodedCommand ').last
         decoded = Base64.decode64(encoded_part).force_encoding('UTF-16LE').encode('UTF-8')
-        expect(decoded).to eq('Write-Host "hello"')
+        expect(decoded).to end_with('Write-Host "hello"')
+      end
+
+      it 'turns progress records off in front of the script' do
+        encoded = transport.powershell_cmd('hostname').split.last
+        decoded = Base64.decode64(encoded).force_encoding('UTF-16LE').encode('UTF-8')
+        expect(decoded).to eq("$ProgressPreference = 'SilentlyContinue'\nhostname")
       end
     end
 
